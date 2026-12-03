@@ -1,0 +1,7 @@
+# RedBus Automation System — Python Dependencies
+# Core runtime dependencies verified against production environment
+playwright>=1.48.0
+openpyxl>=3.1.5
+
+# Optional GUI enhancement (Tkinter is bundled with standard Python on Windows)
+# customtkinter>=5.2.0

@@ -1,0 +1,117 @@
+{
+  "contract_name": "REDBUS_PRICING_AND_BOOKED_SEATS_BUSINESS_LOGIC_CONTRACT",
+  "calculation_version": "2.1.0",
+  "approval_required_for_modification": true,
+  "excel_formulas": {
+    "column_I_book_percent": {
+      "formula_template": "=G{row}/H{row}*100",
+      "number_format": "0.00\"%\""
+    },
+    "column_L_basic_per_rate_high": {
+      "formula_template": "=(K{row}-J{row})/K{row}*100",
+      "number_format": "0.00\"%\""
+    },
+    "column_N_discount": {
+      "formula_template": "=(K{row}-M{row})/K{row}*100",
+      "number_format": "0.00\"%\""
+    },
+    "column_S_total_running_hrs": {
+      "formula_template": "=MOD(R{row}-P{row},1*24)",
+      "number_format": "[h]:mm"
+    },
+    "row_shift_reconciliation": "MANDATORY_AFTER_EVERY_INSERT_OR_DELETE_ROWS"
+  },
+  "definitions": {
+    "task1_actual_rate": {
+      "definition": "EXACT FINAL CONSUMER-FACING RATE DISPLAYED ON THE MAIN REDBUS BUS LISTING CARD",
+      "field_priority": [
+        "operatorOfferCampaign.Vld==true -> min(CmpgList[].DiscountedPrices)",
+        "fareDetailsBySeatType[*].discountedPrice -> min(...)",
+        "finalDiscountedFare / discountedFare / discountedPrice",
+        "cardFare / finalFare / minFare",
+        "fareDetailsBySeatType[*].basePrice / fare -> min(...)",
+        "fareList -> min(...)"
+      ],
+      "prohibited": [
+        "OriginalPrices",
+        "seat_layout_fares",
+        "average_rate",
+        "basic_rate",
+        "arbitrary_gst",
+        "stale_or_cross_date_fare",
+        "zero_or_fabricated_values"
+      ],
+      "missing_status": "ACTUAL_RATE_UNVERIFIED",
+      "schema_change_status": "SOURCE_SCHEMA_CHANGED"
+    },
+    "task1_average_rate": {
+      "definition": "STATISTICAL MODE OF ELIGIBLE CURRENT SEAT FARES FROM COMPLETE APPLICABLE SEAT LAYOUT",
+      "seat_eligibility": "Deduplicated real physical passenger seats (excluding RB_*, aisles, exits, driver, blocked/reserved seats); available seats when any exist, all real seats if sold out",
+      "fare_field_priority": [
+        "fares.DP",
+        "seat.DP",
+        "fares.amount (minus explicit positive tax_sum if gross)",
+        "fares.net",
+        "fares.totalFare (minus explicit positive tax_sum if gross)",
+        "fares.fare / Fare / price",
+        "seat.fare / Fare / amount / net / totalFare / price"
+      ],
+      "tie_breaking": "DETERMINISTIC_LOWEST_TIED_FARE",
+      "prohibited": [
+        "arithmetic_mean",
+        "median",
+        "min_fare",
+        "max_fare",
+        "arbitrary_gst_normalization",
+        "incomplete_layout_labeled_verified"
+      ],
+      "missing_status": "AVERAGE_RATE_UNVERIFIED"
+    },
+    "task1_basic_rate": {
+      "definition": "MAXIMUM ELIGIBLE ORIGINAL/BASE SEAT FARE FROM COMPLETE APPLICABLE SEAT LAYOUT",
+      "fare_field_priority": [
+        "fares.OP / originalFare / originalPrice / basicFare / baseFare / basePrice / mrp",
+        "seat.OP / originalFare / originalPrice / basicFare / baseFare / basePrice / mrp",
+        "when_discounted_only: pre_discount_gross_fare (minus explicit positive tax_sum) strictly > DP",
+        "when_not_discounted_only: standard_undiscounted_seat_fare (minus explicit positive tax_sum if gross)"
+      ],
+      "prohibited": [
+        "discounted_seat_fare_DP",
+        "average_rate",
+        "actual_rate",
+        "arbitrary_gst_addition_or_subtraction",
+        "crossed_out_listing_fare_substitution"
+      ],
+      "missing_status": "BASIC_RATE_UNVERIFIED"
+    },
+    "booked_seats": {
+      "definition": "EXACT COUNT OF UNIQUE PASSENGER SEATS CLASSIFIED AS BOOKED UNDER APPROVED SOURCE-STATUS RULES",
+      "shared_by": ["TASK1", "TASK2"],
+      "deduplication_key": "deck(Z/zIndex/deck) + seat_id(Id/id/seat_id/seatId/name/seatName)",
+      "excluded_non_passenger": ["RB_*", "AISLE", "DRIVER", "STAIRS", "EMPTY", "GANGWAY", "WALKWAY", "EXIT", "isSeat==False", "Width==0 && Height==0"],
+      "blocked_or_reserved_excluded_from_booked": ["IsBlocked==True", "isBlocked==True", "isBlockedSeat==True", "isReserved==True", "seatStatus/status in BLOCKED/RESERVED/QUOTA_BLOCKED/LADIES_BLOCKED/HOLD/LOCKED"],
+      "missing_or_incomplete_status": "BOOKED_SEATS_UNVERIFIED / PARTIAL_SEAT_LAYOUT_MISSING"
+    },
+    "total_seats_and_book_percent": {
+      "total_seats": "VERIFIED_TOTAL_ELIGIBLE_PASSENGER_SEAT_CAPACITY",
+      "book_percent_formula": "BOOKED_SEATS / TOTAL_SEATS * 100",
+      "invariants": [
+        "booked_seats >= 0 (int)",
+        "total_seats > 0 (int)",
+        "booked_seats <= total_seats",
+        "0 <= book_percent <= 100",
+        "missing_values_never_converted_to_zero"
+      ]
+    },
+    "task2_datewise_sync": {
+      "task2_rate": "EXACT_ACTUAL_RATE_FOR_SPECIFIC_TRAVEL_DATE",
+      "task2_booked": "EXACT_BOOKED_SEATS_FOR_SPECIFIC_TRAVEL_DATE",
+      "same_snapshot_invariant": "TASK1_ACTUAL_RATE == TASK2_RATE AND TASK1_BOOKED_SEATS == TASK2_BOOKED"
+    },
+    "gst_treatment": "Subtract ONLY explicit positive tax keys (BusOperatorGST, GST, gst, tax, taxAmount) on gross amount/totalFare consistently for both current and original/base fares; never apply arbitrary percentages.",
+    "bus_and_snapshot_identity": {
+      "bus_identity": "route_id + direction + operator_id + service_id + bus_id",
+      "snapshot_identity": "collection_timestamp + snapshot_id + travel_date + calculation_version"
+    }
+  }
+}

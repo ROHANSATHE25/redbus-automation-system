@@ -1,0 +1,88 @@
+# ==============================================================================
+# RedBus Automation System — Comprehensive .gitignore
+# Protects against accidental commits of production datasets, credentials,
+# local paths, databases, checkpoints, logs, caches, and build artifacts.
+# ==============================================================================
+
+# --- Production Excel Reports & Real Operator Datasets ---
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+!sample_data/*.xlsx
+!sample_data/*.csv
+
+# --- Databases, Checkpoints & Backups ---
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+task1_checkpoint_*.db
+task1_checkpoint_*.json
+task2_checkpoint_*.db
+task2_checkpoint_*.json
+task3_checkpoint*.json
+checkpoint_*.json
+redbus_master_store.db*
+task3_db_backups/
+backups/
+
+# --- Runtime & Local Machine Configuration ---
+control_panel_config.json
+run_manifest.json
+pipeline_benchmark_report.json
+redbus_automation.lock
+*.lock
+sample_seat_layout.json
+validation_*.json
+
+# --- Secrets, Credentials & Environment Files ---
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*secret*
+*credential*
+*cookie*
+*token*
+!SECURITY.md
+
+# --- Logs & Audit Outputs ---
+*.log
+logs/
+audit_reports/
+scratch/
+RESCUE_*.xlsx
+.tmp_*
+
+# --- Python Bytecode, Virtual Environments & Caches ---
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+ENV/
+build/
+dist/
+*.egg-info/
+
+# --- IDE & OS Artifacts ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.bak
+*.bak_*
+*.tmp
+*.swp

@@ -1,0 +1,48 @@
+{
+  "calculation_version": "2.1.0",
+  "rate_calculator.py": "511d1a69de0fc2bffc9576b2fee7731a8a2a9c36d7ef9cb9b5feaf3e77320900",
+  "business_logic_contract.json": "251187a1a2f7ca8f547387074cd917258733627e5822105b5ff7ffceeebb25ab",
+  "golden_regression_tests.py": "b419c2bbf6413227a1f432a9e36b067757000f1a498998306fb2ad5b37d40f36",
+  "rate_calculator_functions": {
+    "parse_valid_positive_fare": "2aae3ee77361596260c4fef5e690e1b8005c22832fc9d9006b3d7eed25438a7a",
+    "_extract_explicit_tax_sum": "535628e8c51ca15b0e985e13f208aaedc9c82d6fb68c3f2710b533b339bc68ec",
+    "extract_listing_actual_rate_with_status": "ce7e8f47cbed84f443ac4ff80c29c6ea08d12ed4d7c2a608faef9d2d2e5bce47",
+    "extract_listing_actual_rate": "a2e9d201e1fcbd40fc4f95f0b9e41bad7d60b74b3ddb713ffe9d851288e87dae",
+    "_is_non_passenger_element": "04b19b288f2c1dd4aa1cdbd9d3a789a363917551c29d66c1c9433b6e9976819b",
+    "_seat_identity_key": "db5312cba5254028f84584d2009d3c6f55603dfaa6e68076111caa272f788fa6",
+    "deduplicate_real_seats": "289674e8fe68f2b79b02b94ec6d66befc7ab0b1723067935ae6c81d831a9e179",
+    "classify_seat_status": "3b0d9e8bd26d8f37624e45c444be410c7c340e14484379f9bf48280ee7967495",
+    "parse_seat_fare": "05d170a95a357022c3ae66886f26dee0159557babfbae12c18f8135dbc3d88c6",
+    "parse_seat_original_base_fare": "d6c412bb702b5d6086d9b3f60375781d395d47f6bcde57e02559521051c5f68e",
+    "calculate_mode_with_tie_info": "342355183bbae1583f7fdbfd560f01fdf6409b54d7f1563e75c9eb8f6f1c1cb3",
+    "calculate_average_rate": "c0a718180f1a5bc156c036fe85a2854509e44905490f348c5eb4596da86461c5",
+    "calculate_basic_rate": "f881eac3cafdd071c7c411b22b57d90fcbb3bccd1b478c23fd9582f50bfc296c",
+    "calculate_book_percent": "6e31dfbb684fc530daef6cb1aaacbf5cf1519b2db3758fb21c8a6f702cf7588e",
+    "calculate_basic_per_rate_high": "0b969439647f7cc9076947e231a700de4da5d030af7871b142b723ca8477767e",
+    "calculate_discount_percent": "24f51142e3e4d64fa41b619ba71a25a4769cbc432519fe3b841eecc1e3109a49",
+    "calculate_running_hours_minutes": "5b4b074e9bae3d688266a02fa29e1196779466cf3b1866fb8f96b54bfe3fdaeb",
+    "build_task1_row_formulas": "1ac74f81e906af18f8602d0bb8c9c4fbfb912cd05b86bca1367a128b69ba8d8b",
+    "calculate_booked_and_total_seats_with_status": "8fc5f3e6e6f0fd71abb14cfc22cec42b68183c1eaea69378e299be13f02dbdb2",
+    "calculate_booked_and_total_seats": "01a035ea8443cc689ebd175b9d66dbeb16efa8a1e19769eb2f1586cbfc71d230",
+    "calculate_seat_layout_rates": "33919acba975b5dd88967a697254df258ba842d88bd68c411fb82929e95e51ed"
+  },
+  "crawler_task1_methods": {
+    "calculate_mode_fare": "6a90b0ce0bcf3901be7e54f9eb4c9c8fed87ec60d053cef64fd01e9a13a0e0a4",
+    "_extract_listing_actual_rate": "58dfba1544fa266b580cd8daf238dee05568b0cd4c74b71626e35ccffd35d1f2",
+    "_extract_seat_layout_rate_details": "26666d6c6a106908a4b2c47e132c92433b221a8992a52641f2456de351e17cd1",
+    "_extract_average_rate": "ff99192ca2106f171f07e9d4eb7161f99544d33397528d0f9338d4d04c82989c",
+    "_extract_basic_rate_with_status": "e12dd076cf7949a781f661b70abef271a9bc3049d7fa316714e489e5a5308275",
+    "_extract_basic_rate": "039108a5a6c244f219bfa35bb0c87c5045e18d67d44bbdb96a39ca66e8f15f7e"
+  },
+  "crawler_task2_methods": {
+    "_extract_listing_actual_rate": "819ccf9ecf47bbe71da5d30646a3bf81e22c350e637225c187a03ee7d4f0dd7f",
+    "_extract_seat_layout_rate_details": "26666d6c6a106908a4b2c47e132c92433b221a8992a52641f2456de351e17cd1",
+    "_extract_average_rate": "ff99192ca2106f171f07e9d4eb7161f99544d33397528d0f9338d4d04c82989c",
+    "_extract_basic_rate_with_status": "e12dd076cf7949a781f661b70abef271a9bc3049d7fa316714e489e5a5308275",
+    "_extract_basic_rate": "039108a5a6c244f219bfa35bb0c87c5045e18d67d44bbdb96a39ca66e8f15f7e"
+  },
+  "excel_engine_task1_methods": {
+    "_write_bus_row": "81776e250fa4f9634a83fd68b686058c1d87c3361f15d4ada236e12429de78e9",
+    "reconcile_sheet_formulas": "3ea789a861a89d63082c747d3eed7c6f9ab7d09e448c110ecbcc4cbd55074d7c"
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "synthetic_dataset": true,
+  "generated_date": "2026-12-03",
+  "route": "Pune - Bengaluru",
+  "operator": "DemoLine Express",
+  "service_id": "DEMO_SVC_001",
+  "seatList": [
+    {
+      "Id": "L1",
+      "Z": 0,
+      "isAvailable": false,
+      "IsBlocked": false,
+      "fares": {
+        "DP": 1350,
+        "OP": 1650,
+        "BusOperatorGST": 0
+      }
+    },
+    {
+      "Id": "L2",
+      "Z": 0,
+      "isAvailable": true,
+      "IsBlocked": false,
+      "fares": {
+        "DP": 1450,
+        "OP": 1650,
+        "BusOperatorGST": 0
+      }
+    },
+    {
+      "Id": "L3",
+      "Z": 0,
+      "isAvailable": true,
+      "IsBlocked": false,
+      "fares": {
+        "DP": 1450,
+        "OP": 1650,
+        "BusOperatorGST": 0
+      }
+    },
+    {
+      "Id": "U1",
+      "Z": 1,
+      "isAvailable": false,
+      "IsBlocked": false,
+      "fares": {
+        "DP": 1350,
+        "OP": 1550,
+        "BusOperatorGST": 0
+      }
+    },
+    {
+      "Id": "U2",
+      "Z": 1,
+      "isAvailable": true,
+      "IsBlocked": true,
+      "fares": {
+        "DP": 1450,
+        "OP": 1550,
+        "BusOperatorGST": 0
+      }
+    },
+    {
+      "Id": "RB_AISLE",
+      "Z": 0,
+      "isSeat": false,
+      "Width": 0,
+      "Height": 0
+    }
+  ]
+}
