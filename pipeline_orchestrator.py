@@ -17,13 +17,14 @@ import time
 from datetime import date
 from typing import Any, Callable, Dict, List, Optional
 
-from config import ROUTES_40, TASK1_DEFAULT_DATE, DateResolution, resolve_date_config
+from config import ROUTES_40, TASK1_DEFAULT_DATE, DateResolution, resolve_date_config, resolve_reporting_period
 from config_task2 import TASK2_DEFAULT_START, TASK2_HARD_END_DATE, get_required_dates
 from config_task3 import (
     DEFAULT_START_DATE as TASK3_DEFAULT_START,
     TASK3_HARD_END_DATE,
     get_task3_output_filename,
 )
+from execution_modes import EXEC_MODE_COORDINATED
 from instance_lock import InstanceLock
 from paths import PROJECT_DIR, DESKTOP_DIR, get_final_workbook_path
 from performance_profiler import PerformanceProfiler
@@ -36,27 +37,30 @@ from runner_task2 import Task2Runner
 from runner_task3 import Task3Runner
 from validation_pipeline import verify_rate_freeze_manifest
 
+DEFAULT_PERFORMANCE_TARGET_SEC = 900.0  # 15-minute non-blocking performance objective
+
 
 def evaluate_acceptance_gate(
     rate_freeze_ok: bool,
     data_complete: bool,
     total_elapsed_sec: float,
     mode: str,
-    target_sec: float = 600.0,
+    target_sec: float = DEFAULT_PERFORMANCE_TARGET_SEC,
 ) -> str:
     """
-    Strict 600-second Acceptance Gate (Section 10):
-      - RATE_REGRESSION           if rate-freeze verification fails
-      - DATA_INCOMPLETE           if required routes/dates/observations are missing or failed
-      - PERFORMANCE_TARGET_FAILED if elapsed time exceeds target_sec (600s)
-      - FULL_SUCCESS              only when all checks pass within <= 600s
+    Data-Accuracy-First Acceptance Gate (15-minute non-blocking performance policy):
+      - RATE_REGRESSION                   if rate-freeze verification fails (HARD BLOCK)
+      - DATA_INCOMPLETE                   if required routes/dates/observations fail (HARD BLOCK)
+      - FULL_SUCCESS_PERFORMANCE_WARNING  if all quality/completeness gates pass, elapsed > target_sec
+                                          (NON-BLOCKING: preserves results, checkpoints & logs warning)
+      - FULL_SUCCESS                      when all quality/completeness gates pass within <= target_sec
     """
     if not rate_freeze_ok:
         return "RATE_REGRESSION"
     if not data_complete:
         return "DATA_INCOMPLETE"
     if total_elapsed_sec > target_sec:
-        return "PERFORMANCE_TARGET_FAILED"
+        return "FULL_SUCCESS_PERFORMANCE_WARNING"
     return "FULL_SUCCESS"
 
 
@@ -84,10 +88,22 @@ class PipelineOrchestrator:
     ):
         self.date_config: DateResolution = resolve_date_config()
         self.task1_date = task1_date or self.date_config.task1_default_date
-        self.task2_start_date = task2_start_date or self.date_config.task2_effective_start_date or TASK2_DEFAULT_START
-        self.task2_end_date = min(task2_end_date or TASK2_HARD_END_DATE, TASK2_HARD_END_DATE)
-        self.task3_start_date = task3_start_date or self.date_config.task3_effective_start_date or TASK3_DEFAULT_START
-        self.task3_end_date = min(task3_end_date or TASK3_HARD_END_DATE, TASK3_HARD_END_DATE)
+        self.task2_start_date = task2_start_date or self.date_config.task2_effective_start_date or self.date_config.reporting_period_start
+        if task2_end_date is not None:
+            self.task2_end_date = task2_end_date
+        elif task2_start_date is not None:
+            _, p_end = resolve_reporting_period(self.task2_start_date)
+            self.task2_end_date = p_end
+        else:
+            self.task2_end_date = self.date_config.task2_end_date
+        self.task3_start_date = task3_start_date or self.date_config.reporting_period_start
+        if task3_end_date is not None:
+            self.task3_end_date = task3_end_date
+        elif task3_start_date is not None:
+            _, p3_end = resolve_reporting_period(self.task3_start_date)
+            self.task3_end_date = p3_end
+        else:
+            self.task3_end_date = self.date_config.reporting_period_end
         self.route_ids = route_ids
         self.headless = headless
         self.max_workers = max(1, int(max_workers))
@@ -108,6 +124,14 @@ class PipelineOrchestrator:
 
         prof_mode = "fast_verified_report" if execution_mode == "fast_report" else "cold_live"
         self.manifest = RunManifest(self.manifest_path, mode=prof_mode)
+        self.manifest.set_resolved_dates({
+            **self.date_config.to_metadata_dict(),
+            "task1_date": self.task1_date.isoformat(),
+            "task2_start_date": self.task2_start_date.isoformat(),
+            "task2_end_date": self.task2_end_date.isoformat(),
+            "task3_start_date": self.task3_start_date.isoformat(),
+            "task3_end_date": self.task3_end_date.isoformat(),
+        })
         self.profiler = PerformanceProfiler(run_label="run_all_3_tasks", mode=prof_mode)
         self.coordinator = RequestCoordinator(
             max_concurrent_requests=max(2, self.max_workers),
@@ -180,7 +204,7 @@ class PipelineOrchestrator:
             stage="task3",
             output_path=self.task3_output,
             date_range=f"{self.task3_start_date}..{self.task3_end_date}",
-            commit_status="COMMITTED" if os.path.isfile(self.task3_output) else "FAILED",
+            commit_status="COMMITTED" if (t3_res.get("success") and os.path.isfile(self.task3_output)) else "FAILED",
             source_inputs=[self.master_output],
             extra={"success": t3_res.get("success")},
         )
@@ -241,12 +265,18 @@ class PipelineOrchestrator:
         t1_elapsed = time.perf_counter() - t1_t0
         self.profiler.record_duration("stage_task1_total_sec", t1_elapsed)
         t1_prior = len(t1_runner.checkpoint_store.load_routes_for_date(self.task1_date, collection_date=self.date_config.collection_date))
+        t1_committed = bool(t1_res.get("published") or t1_res.get("success")) and os.path.isfile(self.master_output)
         self.manifest.record_stage(
             stage="task1",
             output_path=self.master_output,
             date_range=str(self.task1_date),
-            commit_status="COMMITTED" if os.path.isfile(self.master_output) else "FAILED",
-            extra={"success": bool(t1_res.get("success")), "routes": t1_res.get("completed_routes", 0)},
+            commit_status="COMMITTED" if t1_committed else "FAILED",
+            extra={
+                "success": bool(t1_res.get("success")),
+                "published": bool(t1_res.get("published")),
+                "routes": t1_res.get("completed_routes", 0),
+                "run_id": self.manifest.run_id,
+            },
         )
 
         if self.stop_event and self.stop_event.is_set():
@@ -270,7 +300,14 @@ class PipelineOrchestrator:
             profiler=self.profiler,
             coordinator=self.coordinator,
             date_config=self.date_config,
+            execution_mode=EXEC_MODE_COORDINATED,
+            coordinated_snapshot_id=t1_runner.snapshot_id,
         )
+        # Forward live DOM evidence captured by Task 1 for the exact same travel date (0 extra requests)
+        t1_iso = self.task1_date.strftime("%Y-%m-%d")
+        for ev_k, ev_val in getattr(t1_runner, "_dom_evidence_map", {}).items():
+            if isinstance(ev_k, tuple) and len(ev_k) >= 3:
+                t2_runner._dom_evidence_map[(ev_k[0], t1_iso, *ev_k[1:])] = dict(ev_val)
         resumed_t2_items = len(t2_runner.checkpoint_data.get("completed_keys", []))
         if resumed_t2_items > 0:
             self.profiler.mode = "warm_resume"
@@ -280,13 +317,19 @@ class PipelineOrchestrator:
         t2_res = await t2_runner.run()
         t2_elapsed = time.perf_counter() - t2_t0
         self.profiler.record_duration("stage_task2_total_sec", t2_elapsed)
+        t2_committed = bool(t2_res.get("published")) and os.path.isfile(verified_t1_wb)
         self.manifest.record_stage(
             stage="task2",
             output_path=verified_t1_wb,
             date_range=f"{self.task2_start_date}..{self.task2_end_date}",
-            commit_status="COMMITTED" if os.path.isfile(verified_t1_wb) else "FAILED",
+            commit_status="COMMITTED" if t2_committed else "FAILED",
             source_inputs=[verified_t1_wb],
-            extra={"success": bool(t2_res.get("success")), "completed_combos": t2_res.get("completed_combos", 0)},
+            extra={
+                "success": bool(t2_res.get("success")),
+                "published": bool(t2_res.get("published")),
+                "completed_combos": t2_res.get("completed_combos", 0),
+                "run_id": self.manifest.run_id,
+            },
         )
 
         if self.stop_event and self.stop_event.is_set():
@@ -340,9 +383,14 @@ class PipelineOrchestrator:
             data_complete=data_complete,
             total_elapsed_sec=total_elapsed,
             mode=self.execution_mode,
-            target_sec=600.0,
+            target_sec=DEFAULT_PERFORMANCE_TARGET_SEC,
         )
+        perf_warning = gate_status == "FULL_SUCCESS_PERFORMANCE_WARNING"
+        overall_success = gate_status in ("FULL_SUCCESS", "FULL_SUCCESS_PERFORMANCE_WARNING")
+        self.profiler.set_meta("performance_target_sec", DEFAULT_PERFORMANCE_TARGET_SEC)
+        self.profiler.set_meta("within_900s_target", total_elapsed <= DEFAULT_PERFORMANCE_TARGET_SEC)
         self.profiler.set_meta("within_600s_target", total_elapsed <= 600.0)
+        self.profiler.set_meta("performance_warning", perf_warning)
         self.profiler.set_meta("stopped_early", stopped)
         self.profiler.set_meta("gate_status", gate_status)
         report_file = self.profiler.save_report(self.report_path)
@@ -352,16 +400,19 @@ class PipelineOrchestrator:
         print("=" * 78)
         print(f"  Execution Mode           : {self.execution_mode} ({self.profiler.mode})")
         print(f"  Combined Wall-Clock Time : {total_elapsed:.2f}s ({total_elapsed / 60.0:.2f} min)")
-        print(f"  600s Target Met          : {'YES' if total_elapsed <= 600.0 else 'NO'}")
-        print(f"  Strict Acceptance Gate   : {gate_status}")
+        print(f"  15-Min Objective (900s)  : {'MET' if total_elapsed <= DEFAULT_PERFORMANCE_TARGET_SEC else 'EXCEEDED (NON-BLOCKING WARNING — DATA PRESERVED)'}")
+        print(f"  Data Quality Gate        : {gate_status}")
         print(f"  Benchmark Report         : {report_file}")
         print("=" * 78 + "\n", flush=True)
 
         return {
-            "success": gate_status == "FULL_SUCCESS",
+            "success": overall_success,
             "gate_status": gate_status,
+            "performance_warning": perf_warning,
+            "performance_target_sec": DEFAULT_PERFORMANCE_TARGET_SEC,
             "stopped": stopped,
             "total_elapsed_sec": round(total_elapsed, 3),
+            "within_900s_target": total_elapsed <= DEFAULT_PERFORMANCE_TARGET_SEC,
             "within_600s_target": total_elapsed <= 600.0,
             "task1": t1_res,
             "task2": t2_res,

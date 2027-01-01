@@ -98,9 +98,11 @@ class Task2ExcelEngine:
         )
 
         self.audit_records: List[Dict[str, Any]] = []
-        self._task2_row_meta: Dict[int, Tuple[str, str, str]] = {}
-        self._t2_route_index_cache: Dict[str, Tuple[Dict, Dict, Dict, Dict]] = {}
-        self._route_sheet_index_cache: Dict[str, Tuple[Dict, Dict, Dict]] = {}
+        self._task2_row_meta: Dict[int, Tuple[str, str, str, str, str]] = {}
+        self._t2_route_index_cache: Dict[str, Tuple[List[Any], Dict[int, List[int]]]] = {}
+        self._route_sheet_index_cache: Dict[str, Tuple[List[Any], Dict[int, List[int]]]] = {}
+        self._route_sheet_row_sids: Dict[Tuple[str, int], Tuple[str, ...]] = {}
+        self._t2_row_to_route_row: Dict[int, Tuple[str, int]] = {}
         self._save_lock = threading.Lock()
         self.save_count: int = 0
 
@@ -167,9 +169,13 @@ class Task2ExcelEngine:
             cell2.fill = self.header_fill
             cell2.border = self.thin_border
 
-        # Fixed display date window (01-Dec-2026 to 15-Dec-2026) — columns never disappear or shift
-        from excel_utils import get_fixed_display_dates
-        fixed_display_dates = get_fixed_display_dates()
+        # Dynamic reporting-period display date axis (preserves 01-15 Dec 2026 and auto-rolls for 16-31 Dec / 2027+)
+        from excel_utils import get_fixed_display_dates, resolve_full_month_period
+        m_start, _ = resolve_full_month_period(self.start_date)
+        _, m_end = resolve_full_month_period(self.end_date)
+        disp_start = min(m_start, self.start_date)
+        disp_end = max(m_end, self.end_date)
+        fixed_display_dates = get_fixed_display_dates(start_date=disp_start, end_date=disp_end)
         self.date_col_map: Dict[str, Tuple[int, int]] = {}
         curr_col = 4
         for d in fixed_display_dates:
@@ -269,11 +275,15 @@ class Task2ExcelEngine:
         for r in range(3, ws_route.max_row + 1):
             op = ws_route.cell(r, 1).value
             if op and str(op).strip():
+                sids = self._route_sheet_row_sids.get((sheet_name, r), ())
                 ref_buses.append({
                     "Operator": str(op).strip(),
+                    "Model Type": ws_route.cell(r, 6).value,
                     "Dep Point": str(ws_route.cell(r, 15).value or "").strip(),
                     "Dep Time": _norm_time(ws_route.cell(r, 16).value),
+                    "service_id": sids[0] if sids else "",
                     "Bus ID": "",
+                    "_route_sheet_row": r,
                 })
         if ref_buses:
             return self.register_reference_buses(route_info, ref_buses)
@@ -281,37 +291,213 @@ class Task2ExcelEngine:
 
     def register_reference_buses(self, route_info: Dict[str, Any], listings: List[Dict[str, Any]]) -> int:
         """
-        Registers validated Task 1 reference buses in TASK2_BOOKED_RATE sheet.
-        Creates exactly one logical row per unique bus identity.
+        Registers validated Task 1 reference buses in TASK2_BOOKED_RATE sheet and binds
+        their verified source service_ids onto both TASK2_BOOKED_RATE and the corresponding
+        individual route worksheet rows so multi-service same-operator/same-time listings
+        reconcile deterministically without creating false duplicate rows.
         """
+        from service_identity import (
+            RowCandidate,
+            reconcile_bus_to_row,
+            extract_source_service_id,
+            build_canonical_task2_bus_id,
+            MATCH_AMBIGUOUS,
+        )
+
         ws = self.wb["TASK2_BOOKED_RATE"]
         r_name = route_info["display_route"]
+        sheet_name = route_info.get("sheet_name") or ""
 
-        # Index existing rows
-        existing_keys = set()
+        # Bind verified Task 1 service_ids to corresponding route sheet rows
+        if sheet_name and sheet_name in self.wb.sheetnames and listings:
+            ws_r = self.wb[sheet_name]
+            rs_rows = [
+                r for r in range(3, ws_r.max_row + 1)
+                if ws_r.cell(r, 1).value and str(ws_r.cell(r, 1).value).strip()
+            ]
+            # 1. Exact positional alignment when listings came directly from the route sheet / Task 1 checkpoint
+            positional_ok = len(rs_rows) == len(listings) and all(
+                _norm(ws_r.cell(rs_rows[i], 1).value) == _norm(listings[i].get("Operator"))
+                and _norm_time(ws_r.cell(rs_rows[i], 16).value) == _norm_time(listings[i].get("Dep Time"))
+                and _norm(ws_r.cell(rs_rows[i], 15).value) == _norm(listings[i].get("Dep Point"))
+                for i in range(len(rs_rows))
+            )
+            if positional_ok:
+                for i, r_idx in enumerate(rs_rows):
+                    listings[i]["_route_sheet_row"] = r_idx
+                    sid_i = extract_source_service_id(listings[i])
+                    if sid_i:
+                        prev = self._route_sheet_row_sids.get((sheet_name, r_idx), ())
+                        if sid_i not in prev:
+                            self._route_sheet_row_sids[(sheet_name, r_idx)] = prev + (sid_i,)
+                self._route_sheet_index_cache.pop(sheet_name, None)
+            else:
+                # 2. Match unambiguously by operator + dep_time + dep_point + model (+ Actual Rate / Total Seats tie-break)
+                used_rs: Set[int] = set()
+                rs_cands = [
+                    RowCandidate(
+                        row_idx=r_idx,
+                        operator_norm=_norm(ws_r.cell(r_idx, 1).value),
+                        dep_time=_norm_time(ws_r.cell(r_idx, 16).value),
+                        dep_point=_norm(ws_r.cell(r_idx, 15).value),
+                        model_norm=_norm(ws_r.cell(r_idx, 6).value),
+                        service_id=(self._route_sheet_row_sids.get((sheet_name, r_idx), ("",))[0]),
+                        service_ids=self._route_sheet_row_sids.get((sheet_name, r_idx), ()),
+                    )
+                    for r_idx in rs_rows
+                ]
+                changed_rs = False
+                for b in listings:
+                    if b.get("_route_sheet_row"):
+                        r_hit = int(b["_route_sheet_row"])
+                        used_rs.add(r_hit)
+                    else:
+                        m = reconcile_bus_to_row(b, rs_cands, used_rs)
+                        r_hit = m.row_idx
+                        if m.status == MATCH_AMBIGUOUS and m.candidate_rows:
+                            # Disambiguate Task 1 reference rows by exact Task 1 Actual Rate & Total Seats
+                            b_act = b.get("Actual Rate")
+                            b_tot = b.get("Total Seats")
+                            exact_t1 = [
+                                cr for cr in m.candidate_rows
+                                if cr not in used_rs
+                                and (b_act is None or ws_r.cell(cr, 13).value is None or abs(float(ws_r.cell(cr, 13).value) - float(b_act)) < 0.01)
+                                and (b_tot is None or ws_r.cell(cr, 8).value is None or int(ws_r.cell(cr, 8).value) == int(b_tot))
+                            ]
+                            if exact_t1:
+                                r_hit = exact_t1[0]
+                        if r_hit is not None:
+                            b["_route_sheet_row"] = r_hit
+                            used_rs.add(r_hit)
+                    if r_hit is not None:
+                        sid_b = extract_source_service_id(b)
+                        if sid_b:
+                            prev = self._route_sheet_row_sids.get((sheet_name, r_hit), ())
+                            if sid_b not in prev:
+                                self._route_sheet_row_sids[(sheet_name, r_hit)] = prev + (sid_b,)
+                                changed_rs = True
+                if changed_rs:
+                    self._route_sheet_index_cache.pop(sheet_name, None)
+
+        # Index existing rows in TASK2_BOOKED_RATE for this route
+        r_norm = _norm(r_name)
+        existing_by_sid: Dict[str, int] = {}
+        existing_rows_for_route: List[int] = []
+        used_bus_ids_on_route: Dict[str, str] = {}
         for r in range(3, ws.max_row + 1):
             op = ws.cell(r, 1).value
             rt = ws.cell(r, 2).value
-            bid = ws.cell(r, 3).value
-            if op and bid:
-                existing_keys.add((_norm(op), _norm(rt), str(bid).strip().lower()))
+            bid_cell = str(ws.cell(r, 3).value or "").strip()
+            if op and _norm(rt) == r_norm:
+                existing_rows_for_route.append(r)
+                op_m, tm_m, pt_m, md_m, sid_m = self._extract_row_meta_full(ws, r)
+                if sid_m:
+                    existing_by_sid[sid_m] = r
+                if bid_cell:
+                    tok_m = f"sid:{op_m}:{sid_m}" if sid_m else f"row:{r}"
+                    used_bus_ids_on_route[bid_cell] = tok_m
 
         added = 0
+        used_existing_t2: Set[int] = set()
         for b in listings:
             op = b.get("Operator") or ""
+            op_n = _norm(op)
             dp_tm = _norm_time(b.get("Dep Time"))
             dp_pt = _norm(b.get("Dep Point"))
-            raw_bid = str(b.get("Bus ID") or b.get("serviceId") or b.get("routeId") or "").strip()
-            if dp_tm:
-                bid = f"{_norm(op)[:8]}_{dp_tm}_{dp_pt[:10]}".strip()
-            elif raw_bid:
-                bid = raw_bid
-            else:
-                bid = f"{_norm(op)[:8]}_{dp_tm}_{dp_pt[:10]}".strip()
+            md_n = _norm(b.get("Model Type"))
+            verified_sid = extract_source_service_id(b)
+            explicit_bid = str(b.get("Bus ID") or "").strip()
+            if explicit_bid and ("_" in explicit_bid and ":" in explicit_bid):
+                from service_identity import parse_composite_bus_id
+                _, _, parsed_sid = parse_composite_bus_id(explicit_bid)
+                if not (b.get("service_id") or b.get("serviceId") or b.get("routeId")):
+                    verified_sid = parsed_sid
+            base_probe = (
+                f"{op_n[:8]}_{dp_tm}_{dp_pt[:10]}".strip()
+                if dp_tm
+                else (explicit_bid or verified_sid or f"{op_n[:8]}".strip())
+            )
 
-            key = (_norm(op), _norm(r_name), bid.strip().lower())
-            if key not in existing_keys:
+            matched_t2_row: Optional[int] = None
+            if verified_sid and verified_sid in existing_by_sid and existing_by_sid[verified_sid] not in used_existing_t2:
+                cand_er = existing_by_sid[verified_sid]
+                e_op_c = self._extract_row_meta_full(ws, cand_er)[0]
+                if not e_op_c or e_op_c == op_n:
+                    matched_t2_row = cand_er
+            if matched_t2_row is None:
+                for er in existing_rows_for_route:
+                    if er in used_existing_t2:
+                        continue
+                    e_bid = str(ws.cell(er, 3).value or "").strip().lower()
+                    e_op, e_tm, e_pt, e_md, e_sid = self._extract_row_meta_full(ws, er)
+                    if verified_sid and e_sid and verified_sid != e_sid:
+                        continue
+                    if e_op == op_n and (
+                        e_bid == base_probe.strip().lower()
+                        or (verified_sid and e_bid == f"{base_probe.strip().lower()}_{verified_sid}")
+                        or (dp_tm and e_tm == dp_tm and (not dp_pt or not e_pt or e_pt == dp_pt or dp_pt.startswith(e_pt)))
+                    ):
+                        matched_t2_row = er
+                        break
+
+            rs_row_link = b.get("_route_sheet_row")
+            b_same_day_bkd = b.get("Booked Seats")
+            b_same_day_rate = b.get("Actual Rate")
+            target_t2_row_for_sync: Optional[int] = None
+            if matched_t2_row is not None:
+                target_t2_row_for_sync = matched_t2_row
+                used_existing_t2.add(matched_t2_row)
+                e_op, e_tm, e_pt, e_md, e_sid = self._extract_row_meta_full(ws, matched_t2_row)
+                eff_sid = verified_sid or e_sid
+                self._task2_row_meta[matched_t2_row] = (
+                    op_n or e_op,
+                    dp_tm or e_tm,
+                    dp_pt or e_pt,
+                    md_n or e_md,
+                    eff_sid,
+                )
+                if eff_sid:
+                    existing_by_sid[eff_sid] = matched_t2_row
+                # Ensure matched row also holds a collision-free canonical Bus ID
+                cur_bid_val = str(ws.cell(matched_t2_row, 3).value or "").strip()
+                row_tok = (
+                    f"sid:{op_n or e_op}:{eff_sid}"
+                    if eff_sid
+                    else f"meta:{op_n or e_op}:{dp_tm or e_tm}:{dp_pt or e_pt}:{md_n or e_md}:r{matched_t2_row}"
+                )
+                if not cur_bid_val or not ("_" in cur_bid_val and ":" in cur_bid_val):
+                    new_bid = build_canonical_task2_bus_id(
+                        {"Operator": op, "Dep Time": dp_tm or e_tm, "Dep Point": dp_pt or e_pt, "Model Type": md_n or e_md, "service_id": eff_sid},
+                        used_bus_ids_on_route=used_bus_ids_on_route,
+                        row_identity_token=row_tok,
+                    )
+                    ws.cell(row=matched_t2_row, column=3, value=new_bid).alignment = Alignment(horizontal="center", vertical="center")
+                else:
+                    owner = used_bus_ids_on_route.get(cur_bid_val)
+                    if owner is not None and owner != row_tok and owner != f"row:{matched_t2_row}":
+                        new_bid = build_canonical_task2_bus_id(
+                            {"Operator": op, "Dep Time": dp_tm or e_tm, "Dep Point": dp_pt or e_pt, "Model Type": md_n or e_md, "service_id": eff_sid},
+                            used_bus_ids_on_route=used_bus_ids_on_route,
+                            row_identity_token=row_tok,
+                        )
+                        ws.cell(row=matched_t2_row, column=3, value=new_bid).alignment = Alignment(horizontal="center", vertical="center")
+                    else:
+                        used_bus_ids_on_route[cur_bid_val] = row_tok
+                if sheet_name and rs_row_link:
+                    self._t2_row_to_route_row[matched_t2_row] = (sheet_name, int(rs_row_link))
+            else:
                 row_idx = ws.max_row + 1
+                target_t2_row_for_sync = row_idx
+                row_tok = (
+                    f"sid:{op_n}:{verified_sid}"
+                    if verified_sid
+                    else f"meta:{op_n}:{dp_tm}:{dp_pt}:{md_n}:r{row_idx}"
+                )
+                bid = build_canonical_task2_bus_id(
+                    {"Operator": op, "Dep Time": dp_tm, "Dep Point": dp_pt, "Model Type": md_n, "service_id": verified_sid},
+                    used_bus_ids_on_route=used_bus_ids_on_route,
+                    row_identity_token=row_tok,
+                )
                 ws.row_dimensions[row_idx].height = 20.0
                 ws.cell(row=row_idx, column=1, value=op).alignment = Alignment(horizontal="left", vertical="center")
                 ws.cell(row=row_idx, column=2, value=r_name).alignment = Alignment(horizontal="left", vertical="center")
@@ -322,25 +508,49 @@ class Task2ExcelEngine:
                     cell.font = self.data_font
                     cell.border = self.thin_border
 
-                existing_keys.add(key)
-                self._task2_row_meta[row_idx] = (_norm(op), dp_tm, dp_pt)
+                self._task2_row_meta[row_idx] = (op_n, dp_tm, dp_pt, md_n, verified_sid)
+                existing_rows_for_route.append(row_idx)
+                used_existing_t2.add(row_idx)
+                if verified_sid:
+                    existing_by_sid[verified_sid] = row_idx
+                if sheet_name and rs_row_link:
+                    self._t2_row_to_route_row[row_idx] = (sheet_name, int(rs_row_link))
                 added += 1
 
-        if added > 0:
-            self._t2_route_index_cache.pop(_norm(r_name), None)
+            # Seed reference-date BOOKED and RATE on TASK2_BOOKED_RATE if not yet populated
+            # so buses that operated during Task 1 (and were written to the route sheet's reference-date
+            # BOOKED/RATE columns) are never omitted from TASK2_BOOKED_RATE if they depart before Task 2 runs.
+            b_ref_dt = normalize_date_val(b.get("Booking Time") or b.get("Dep Time"))
+            if target_t2_row_for_sync is not None and b_ref_dt and b_ref_dt in self.date_col_map:
+                tb_c, tr_c = self.date_col_map[b_ref_dt]
+                if b_same_day_bkd is not None and ws.cell(target_t2_row_for_sync, tb_c).value is None:
+                    cb_s = ws.cell(target_t2_row_for_sync, tb_c, b_same_day_bkd)
+                    cb_s.alignment = Alignment(horizontal="right", vertical="center")
+                    cb_s.number_format = "#,##0"
+                if b_same_day_rate is not None and ws.cell(target_t2_row_for_sync, tr_c).value is None:
+                    cr_s = ws.cell(target_t2_row_for_sync, tr_c, b_same_day_rate)
+                    cr_s.alignment = Alignment(horizontal="right", vertical="center")
+                    cr_s.number_format = "#,##0"
+
+        self._t2_route_index_cache.pop(r_norm, None)
         return added
 
-    def _extract_row_meta(self, ws, row_idx: int) -> Tuple[str, str, str]:
+    def _extract_row_meta_full(self, ws, row_idx: int) -> Tuple[str, str, str, str, str]:
         if row_idx in self._task2_row_meta:
-            return self._task2_row_meta[row_idx]
+            meta = self._task2_row_meta[row_idx]
+            if len(meta) == 5:
+                return meta
+            op_m, tm_m, pt_m = meta[:3]
+            return (op_m, tm_m, pt_m, "", "")
+        from service_identity import parse_composite_bus_id
         op = _norm(ws.cell(row_idx, 1).value)
         bid = str(ws.cell(row_idx, 3).value or "").strip()
-        parts = bid.split("_")
-        if len(parts) >= 3 and ":" in parts[1]:
-            tm = _norm_time(parts[1])
-            pt = _norm("_".join(parts[2:]))
-            return (op, tm, pt)
-        return (op, "", "")
+        tm, pt, verified_sid = parse_composite_bus_id(bid)
+        return (op, tm, pt, "", verified_sid)
+
+    def _extract_row_meta(self, ws, row_idx: int) -> Tuple[str, str, str]:
+        op_m, tm_m, pt_m, _, _ = self._extract_row_meta_full(ws, row_idx)
+        return (op_m, tm_m, pt_m)
 
     def get_route_reference_keys(self, route_info: Dict[str, Any]) -> Tuple[Set[Tuple[str, str]], Set[str]]:
         """
@@ -529,62 +739,85 @@ class Task2ExcelEngine:
                 for r in range(3, ws.max_row + 1)
             )
 
-        # Cached O(1) lookup indices for this route in TASK2_BOOKED_RATE
+        # Cached strict RowCandidate list & verified physical duplicates for this route in TASK2_BOOKED_RATE
+        from service_identity import (
+            RowCandidate,
+            reconcile_bus_to_row,
+            find_verified_physical_duplicates,
+            MATCH_AMBIGUOUS,
+            MATCH_UNMATCHED,
+            extract_source_service_id,
+            build_canonical_task2_bus_id,
+            parse_composite_bus_id,
+        )
+
         r_norm = _norm(r_name)
+        used_bus_ids_on_route: Dict[str, str] = {}
+        for r_scan in range(3, ws.max_row + 1):
+            if ws.cell(r_scan, 1).value and _norm(ws.cell(r_scan, 2).value) == r_norm:
+                b_cell = str(ws.cell(r_scan, 3).value or "").strip()
+                if b_cell:
+                    op_s, tm_s, pt_s, md_s, sid_s = self._extract_row_meta_full(ws, r_scan)
+                    used_bus_ids_on_route[b_cell] = (
+                        f"sid:{op_s}:{sid_s}" if sid_s else f"meta:{op_s}:{tm_s}:{pt_s}:{md_s}:r{r_scan}"
+                    )
+
         cached_t2 = self._t2_route_index_cache.get(r_norm)
         if cached_t2 is not None:
-            exact_index, op_time_index, id_index, duplicate_linked_rows = cached_t2
+            candidates, duplicate_linked_rows = cached_t2
         else:
-            exact_index = {}
-            op_time_index = {}
-            id_index = {}
-            route_rows = []
-            for r in range(3, ws.max_row + 1):
-                op = ws.cell(r, 1).value
-                rt = ws.cell(r, 2).value
-                if op and _norm(rt) == r_norm:
-                    route_rows.append(r)
-                    bid = ws.cell(r, 3).value
-                    op_norm, tm_norm, pt_norm = self._extract_row_meta(ws, r)
-                    if tm_norm:
-                        exact_index.setdefault((op_norm, tm_norm, pt_norm), []).append(r)
-                        exact_index.setdefault((op_norm, tm_norm, pt_norm[:10]), []).append(r)
-                        op_time_index.setdefault((op_norm, tm_norm), []).append(r)
-                    if bid:
-                        id_index.setdefault((op_norm, str(bid).strip().lower()), []).append(r)
+            candidates: List[RowCandidate] = []
+            t2_route_rows = [
+                r for r in range(3, ws.max_row + 1)
+                if ws.cell(r, 1).value and _norm(ws.cell(r, 2).value) == r_norm
+            ]
+            s_name_link = route_info.get("sheet_name")
+            ws_rs_link = self.wb[s_name_link] if (s_name_link and s_name_link in self.wb.sheetnames) else None
+            rs_link_rows = (
+                [
+                    rr for rr in range(3, ws_rs_link.max_row + 1)
+                    if ws_rs_link.cell(rr, 1).value and str(ws_rs_link.cell(rr, 1).value).strip()
+                ]
+                if ws_rs_link is not None
+                else []
+            )
+            aligned_rs = ws_rs_link is not None and len(t2_route_rows) == len(rs_link_rows)
+            for pos_i, r in enumerate(t2_route_rows):
+                op_norm_r, tm_norm_r, pt_norm_r, md_norm_r, sid_meta = self._extract_row_meta_full(ws, r)
+                _, _, parsed_sid = parse_composite_bus_id(ws.cell(r, 3).value)
+                verified_sid = sid_meta or parsed_sid
+                if aligned_rs:
+                    rr = rs_link_rows[pos_i]
+                    if _norm(ws_rs_link.cell(rr, 1).value) == op_norm_r:
+                        tm_rs = _norm_time(ws_rs_link.cell(rr, 16).value)
+                        pt_rs = _norm(ws_rs_link.cell(rr, 15).value)
+                        md_rs = _norm(ws_rs_link.cell(rr, 6).value)
+                        tm_norm_r = tm_rs or tm_norm_r
+                        if pt_rs:
+                            pt_norm_r = pt_rs
+                        md_norm_r = md_rs or md_norm_r
+                        if not verified_sid:
+                            rs_sids = self._route_sheet_row_sids.get((s_name_link, rr), ())
+                            if rs_sids:
+                                verified_sid = rs_sids[0]
+                sids_tuple = (verified_sid,) if verified_sid else ()
+                candidates.append(
+                    RowCandidate(
+                        row_idx=r,
+                        operator_norm=op_norm_r,
+                        dep_time=tm_norm_r,
+                        dep_point=pt_norm_r,
+                        model_norm=md_norm_r,
+                        service_id=verified_sid,
+                        service_ids=sids_tuple,
+                    )
+                )
+            duplicate_linked_rows = find_verified_physical_duplicates(candidates)
+            self._t2_route_index_cache[r_norm] = (candidates, duplicate_linked_rows)
 
-            duplicate_linked_rows = {}
-            # Group by operator first so duplicate scan is O(k^2) per operator instead of O(N^2) across route
-            rows_by_op: Dict[str, List[Tuple[int, str, str, str]]] = {}
-            for r in route_rows:
-                op_n, tm_n, pt_n = self._extract_row_meta(ws, r)
-                bid_n = str(ws.cell(r, 3).value or "").strip().lower()
-                if op_n:
-                    rows_by_op.setdefault(op_n, []).append((r, tm_n, pt_n, bid_n))
-
-            for op_group in rows_by_op.values():
-                if len(op_group) < 2:
-                    continue
-                for i in range(len(op_group)):
-                    r1, tm1, pt1, bid1 = op_group[i]
-                    for j in range(i + 1, len(op_group)):
-                        r2, tm2, pt2, bid2 = op_group[j]
-                        is_dup = False
-                        if (tm1 and tm1 == tm2 and pt1 and pt1 == pt2) or (bid1 and bid1 == bid2):
-                            is_dup = True
-                        elif tm1 and tm2:
-                            try:
-                                m1 = int(tm1.split(":")[0]) * 60 + int(tm1.split(":")[1])
-                                m2 = int(tm2.split(":")[0]) * 60 + int(tm2.split(":")[1])
-                                if abs(m1 - m2) <= 30:
-                                    is_dup = True
-                            except Exception:
-                                pass
-                        if is_dup:
-                            duplicate_linked_rows.setdefault(r1, []).append(r2)
-                            duplicate_linked_rows.setdefault(r2, []).append(r1)
-
-            self._t2_route_index_cache[r_norm] = (exact_index, op_time_index, id_index, duplicate_linked_rows)
+        active_sids_on_date = {
+            s for b in listings if (s := extract_source_service_id(b))
+        }
 
         buses_written = 0
         new_rows_added = 0
@@ -594,6 +827,8 @@ class Task2ExcelEngine:
         blank_cells = 0
         blank_reasons: List[str] = []
         unmatched_count = 0
+        ambiguous_count = 0
+        ambiguous_reasons: List[str] = []
         used_rows = set()
 
         for bus in listings:
@@ -601,87 +836,82 @@ class Task2ExcelEngine:
             op_norm = _norm(op)
             dp_tm = _norm_time(bus.get("Dep Time"))
             dp_pt = _norm(bus.get("Dep Point"))
-            bid = str(bus.get("Bus ID") or bus.get("serviceId") or bus.get("routeId") or "").strip().lower()
+            md_norm = _norm(bus.get("Model Type"))
+            bid = extract_source_service_id(bus)
 
-            target_row = None
-            if dp_tm:
-                # 1. Match by (operator, departure time, departure point)
-                for k_ex in ((op_norm, dp_tm, dp_pt), (op_norm, dp_tm, dp_pt[:10])):
-                    for cand in exact_index.get(k_ex, []):
-                        if cand not in used_rows:
-                            target_row = cand
-                            break
-                    if target_row is not None:
-                        break
-                # 2. Match by (operator, departure time)
-                if target_row is None:
-                    for cand in op_time_index.get((op_norm, dp_tm), []):
-                        if cand not in used_rows:
-                            target_row = cand
-                            break
-            elif bid:
-                for cand in id_index.get((op_norm, bid), []):
-                    if cand not in used_rows:
-                        target_row = cand
-                        break
+            match_res = reconcile_bus_to_row(
+                bus,
+                candidates,
+                used_rows,
+                active_date_service_ids=active_sids_on_date,
+            )
+            target_row = match_res.row_idx
 
-            # 3. Match by (operator, boarding point time / point) from seat layout
-            if target_row is None and (bus.get("bp_times") or bus.get("bp_list")):
-                bp_times = bus.get("bp_times") or set()
-                bp_list = bus.get("bp_list") or []
-                for pt, tm in bp_list:
-                    pt_n = _norm(pt)
-                    tm_n = _norm_time(tm)
-                    if tm_n:
-                        for k_ex in ((op_norm, tm_n, pt_n), (op_norm, tm_n, pt_n[:10])):
-                            for cand in exact_index.get(k_ex, []):
-                                if cand not in used_rows:
-                                    target_row = cand
-                                    break
-                            if target_row is not None:
-                                break
-                    if target_row is not None:
-                        break
-                if target_row is None:
-                    for tm in sorted(bp_times):
-                        for cand in op_time_index.get((op_norm, tm), []):
-                            if cand not in used_rows:
-                                target_row = cand
-                                break
-                        if target_row is not None:
-                            break
+            if match_res.status == MATCH_AMBIGUOUS:
+                ambiguous_count += 1
+                unmatched_count += 1
+                msg = f"AMBIGUOUS_MATCH ({match_res.reason}): {op} (sid={bid or 'N/A'}, dep_time={dp_tm or 'N/A'}, dep_point={bus.get('Dep Point') or 'N/A'})"
+                ambiguous_reasons.append(msg)
+                print(f"[Task2ExcelEngine] {r_name} [{d_iso}] {msg}")
+                continue
 
             if target_row is None:
-                if has_route_rows:
-                    # Do NOT fall back to any free row of the same operator; do not write; log as UNMATCHED
-                    unmatched_count += 1
-                    msg = f"UNMATCHED: {op} (dep_time={dp_tm or 'N/A'}, dep_point={bus.get('Dep Point') or 'N/A'})"
-                    print(f"[Task2ExcelEngine] {r_name} [{d_iso}] {msg}")
-                    continue
-                else:
-                    # Only if route had zero reference rows at all (synthetic test without reference registration)
-                    target_row = ws.max_row + 1
-                    new_rows_added += 1
-                    ws.row_dimensions[target_row].height = 20.0
-                    comp_id = f"{op_norm[:8]}_{dp_tm}_{dp_pt[:10]}" if dp_tm else (bid or f"{op_norm[:8]}")
-                    ws.cell(row=target_row, column=1, value=op).alignment = Alignment(horizontal="left", vertical="center")
-                    ws.cell(row=target_row, column=2, value=r_name).alignment = Alignment(horizontal="left", vertical="center")
-                    ws.cell(row=target_row, column=3, value=comp_id).alignment = Alignment(horizontal="center", vertical="center")
+                # Section 6: Discover and preserve genuinely new future-date bus services
+                # instead of silently discarding them when Task 1's date lacked that service.
+                target_row = ws.max_row + 1
+                new_rows_added += 1
+                ws.row_dimensions[target_row].height = 20.0
+                row_tok = (
+                    f"sid:{op_norm}:{bid}"
+                    if bid
+                    else f"meta:{op_norm}:{dp_tm}:{dp_pt}:{md_norm}:r{target_row}"
+                )
+                comp_id = build_canonical_task2_bus_id(
+                    {"Operator": op, "Dep Time": dp_tm, "Dep Point": dp_pt, "Model Type": md_norm, "service_id": bid},
+                    used_bus_ids_on_route=used_bus_ids_on_route,
+                    row_identity_token=row_tok,
+                )
+                ws.cell(row=target_row, column=1, value=op).alignment = Alignment(horizontal="left", vertical="center")
+                ws.cell(row=target_row, column=2, value=r_name).alignment = Alignment(horizontal="left", vertical="center")
+                ws.cell(row=target_row, column=3, value=comp_id).alignment = Alignment(horizontal="center", vertical="center")
 
-                    for c in range(1, ws.max_column + 1):
-                        cell = ws.cell(row=target_row, column=c)
-                        cell.font = self.data_font
-                        cell.border = self.thin_border
+                for c in range(1, ws.max_column + 1):
+                    cell = ws.cell(row=target_row, column=c)
+                    cell.font = self.data_font
+                    cell.border = self.thin_border
 
-                    self._task2_row_meta[target_row] = (op_norm, dp_tm, dp_pt)
-                    if dp_tm:
-                        exact_index.setdefault((op_norm, dp_tm, dp_pt), []).append(target_row)
-                        exact_index.setdefault((op_norm, dp_tm, dp_pt[:10]), []).append(target_row)
-                        op_time_index.setdefault((op_norm, dp_tm), []).append(target_row)
-                    if bid:
-                        id_index.setdefault((op_norm, bid), []).append(target_row)
+                self._task2_row_meta[target_row] = (op_norm, dp_tm, dp_pt, md_norm, bid)
+                candidates.append(
+                    RowCandidate(
+                        row_idx=target_row,
+                        operator_norm=op_norm,
+                        dep_time=dp_tm,
+                        dep_point=dp_pt,
+                        model_norm=md_norm,
+                        service_id=bid,
+                        service_ids=(bid,) if bid else (),
+                    )
+                )
             else:
                 existing_updated += 1
+                if bid:
+                    for c_cand in candidates:
+                        if c_cand.row_idx == target_row:
+                            if not c_cand.service_id:
+                                c_cand.service_id = bid
+                            if bid not in c_cand.service_ids:
+                                c_cand.service_ids = tuple(c_cand.service_ids) + (bid,)
+                            if not c_cand.model_norm and md_norm:
+                                c_cand.model_norm = md_norm
+                            break
+                    e_op, e_tm, e_pt, e_md, e_sid = self._extract_row_meta_full(ws, target_row)
+                    self._task2_row_meta[target_row] = (
+                        e_op or op_norm,
+                        e_tm or dp_tm,
+                        e_pt or dp_pt,
+                        e_md or md_norm,
+                        e_sid or bid,
+                    )
 
             used_rows.add(target_row)
 
@@ -692,15 +922,14 @@ class Task2ExcelEngine:
             cell_b = ws.cell(row=target_row, column=booked_col)
             cell_r = ws.cell(row=target_row, column=rate_col)
 
-            # Never overwrite an existing non-empty BOOKED or RATE cell with None/blank
+            # Snapshot consistency (Defect 6): never mix historical BOOKED with current RATE or vice versa.
             if booked_val is not None:
                 cell_b.value = booked_val
                 cell_b.alignment = Alignment(horizontal="right", vertical="center")
                 cell_b.number_format = "#,##0"
                 booked_filled += 1
-            elif cell_b.value is not None and str(cell_b.value).strip() != "":
-                booked_filled += 1
             else:
+                cell_b.value = None
                 blank_cells += 1
                 reason_b = bus.get("sl_error") or "Seat layout unavailable"
                 blank_reasons.append(f"{op} ({dp_tm or bid}) BOOKED: {reason_b}")
@@ -710,16 +939,15 @@ class Task2ExcelEngine:
                 cell_r.alignment = Alignment(horizontal="right", vertical="center")
                 cell_r.number_format = "#,##0"
                 rate_filled += 1
-            elif cell_r.value is not None and str(cell_r.value).strip() != "":
-                rate_filled += 1
             else:
+                cell_r.value = None
                 blank_cells += 1
                 reason_r = bus.get("rate_error") or "Missing verified listing rate field"
                 blank_reasons.append(f"{op} ({dp_tm or bid}) RATE: {reason_r}")
 
             buses_written += 1
 
-            # Populate linked duplicate reference rows if present
+            # Populate linked duplicate reference rows ONLY when verified identical physical service_id
             if target_row is not None and target_row in duplicate_linked_rows:
                 for d_row in duplicate_linked_rows[target_row]:
                     if d_row not in used_rows:
@@ -731,23 +959,38 @@ class Task2ExcelEngine:
                             d_cell_b.alignment = Alignment(horizontal="right", vertical="center")
                             d_cell_b.number_format = "#,##0"
                             booked_filled += 1
+                        else:
+                            d_cell_b.value = None
                         if rate_val is not None:
                             d_cell_r.value = rate_val
                             d_cell_r.alignment = Alignment(horizontal="right", vertical="center")
                             d_cell_r.number_format = "#,##0"
                             rate_filled += 1
+                        else:
+                            d_cell_r.value = None
                         buses_written += 1
 
         # Also populate the route-specific worksheet date columns (e.g. HYDERABAD TO GOA)
+        # and append verified future-date services absent from Task 1 without fabricating Task 1 metadata.
         sheet_name = route_info.get("sheet_name")
+        route_stats: Dict[str, Any] = {}
         if sheet_name and sheet_name in self.wb.sheetnames:
-            route_stats = self._update_route_sheet_data(sheet_name, listings, travel_date)
-            # If TASK2_BOOKED_RATE was seeded from route sheet, counts align; otherwise reflect route sheet blanks if higher
+            route_stats = self._update_route_sheet_data(
+                sheet_name,
+                listings,
+                travel_date,
+                route_info=route_info,
+            )
             if route_stats:
                 unmatched_count = max(unmatched_count, route_stats.get("unmatched_count", 0))
+                ambiguous_count = max(ambiguous_count, route_stats.get("ambiguous_count", 0))
+                for ar in (route_stats.get("ambiguous_reasons") or []):
+                    if ar not in ambiguous_reasons:
+                        ambiguous_reasons.append(ar)
 
         total_ref_buses = len([r for r in range(3, ws.max_row + 1) if ws.cell(r, 1).value and _norm(ws.cell(r, 2).value) == _norm(r_name)])
         not_operating_count = max(0, total_ref_buses - len(used_rows))
+        persisted = self.get_persisted_route_date_counts(route_info, travel_date)
 
         return {
             "buses_written": buses_written,
@@ -758,9 +1001,108 @@ class Task2ExcelEngine:
             "blank_cells": blank_cells,
             "blank_reasons": blank_reasons,
             "unmatched_count": unmatched_count,
+            "ambiguous_count": ambiguous_count,
+            "ambiguous_reasons": ambiguous_reasons,
+            "route_sheet_matched": route_stats.get("matched", 0),
+            "route_sheet_new_rows_added": route_stats.get("new_rows_added", 0),
+            "route_sheet_booked_filled": route_stats.get("booked_filled", 0),
+            "route_sheet_rate_filled": route_stats.get("rate_filled", 0),
+            "persisted_records": persisted["persisted_records"],
+            "persisted_booked": persisted["persisted_booked"],
+            "persisted_rate": persisted["persisted_rate"],
+            "persisted_blank_cells": persisted["persisted_blank_cells"],
+            "persisted_blank_reasons": persisted["persisted_blank_reasons"],
             "total_ref_buses": total_ref_buses,
             "matched_ref_buses": len(used_rows),
             "not_operating_count": not_operating_count,
+        }
+
+    def get_persisted_route_date_counts(self, route_info: Dict[str, Any], travel_date: date) -> Dict[str, Any]:
+        """
+        Measures actual persisted service-date records, BOOKED cells, RATE cells, and blank cells
+        directly from the workbook worksheets (`TASK2_BOOKED_RATE` and the individual route sheet)
+        for `(route_info, travel_date)`. Includes any reference-seeded same-day Task 1 rows that
+        operated earlier on `travel_date` before the Task 2 crawl.
+        """
+        d_iso = travel_date.strftime("%Y-%m-%d")
+        ws_t2 = self.wb["TASK2_BOOKED_RATE"] if "TASK2_BOOKED_RATE" in self.wb.sheetnames else None
+        r_norm = _norm(route_info.get("display_route") or "")
+
+        t2_records = 0
+        t2_booked = 0
+        t2_rate = 0
+        t2_blanks = 0
+        extra_blank_reasons: List[str] = []
+
+        if ws_t2 is not None and d_iso in self.date_col_map:
+            tb_c, tr_c = self.date_col_map[d_iso]
+            for r in range(3, ws_t2.max_row + 1):
+                if ws_t2.cell(r, 1).value and _norm(ws_t2.cell(r, 2).value) == r_norm:
+                    vb = ws_t2.cell(r, tb_c).value
+                    vr = ws_t2.cell(r, tr_c).value
+                    has_b = vb not in (None, "")
+                    has_r = vr not in (None, "")
+                    if has_b or has_r:
+                        t2_records += 1
+                        if has_b:
+                            t2_booked += 1
+                        else:
+                            t2_blanks += 1
+                            extra_blank_reasons.append(
+                                f"{ws_t2.cell(r, 1).value} ({ws_t2.cell(r, 3).value}) BOOKED: Seat layout unavailable"
+                            )
+                        if has_r:
+                            t2_rate += 1
+                        else:
+                            t2_blanks += 1
+                            extra_blank_reasons.append(
+                                f"{ws_t2.cell(r, 1).value} ({ws_t2.cell(r, 3).value}) RATE: Missing verified listing rate"
+                            )
+
+        sheet_name = route_info.get("sheet_name")
+        if sheet_name and sheet_name in self.wb.sheetnames:
+            ws_r = self.wb[sheet_name]
+            rb_c, rr_c = self._route_date_col_cache.get((sheet_name, d_iso), (None, None))
+            if rb_c is None:
+                for c_idx in range(22, ws_r.max_column + 1):
+                    if normalize_date_val(ws_r.cell(1, c_idx).value) == d_iso:
+                        rb_c, rr_c = c_idx, c_idx + 1
+                        break
+            if rb_c is not None and rr_c is not None:
+                rs_records = 0
+                rs_booked = 0
+                rs_rate = 0
+                rs_blanks = 0
+                for r in range(3, ws_r.max_row + 1):
+                    if ws_r.cell(r, 1).value and str(ws_r.cell(r, 1).value).strip():
+                        vb = ws_r.cell(r, rb_c).value
+                        vr = ws_r.cell(r, rr_c).value
+                        has_b = vb not in (None, "")
+                        has_r = vr not in (None, "")
+                        if has_b or has_r:
+                            rs_records += 1
+                            if has_b:
+                                rs_booked += 1
+                            else:
+                                rs_blanks += 1
+                            if has_r:
+                                rs_rate += 1
+                            else:
+                                rs_blanks += 1
+                return {
+                    "persisted_records": min(t2_records, rs_records),
+                    "persisted_booked": min(t2_booked, rs_booked),
+                    "persisted_rate": min(t2_rate, rs_rate),
+                    "persisted_blank_cells": max(t2_blanks, rs_blanks),
+                    "persisted_blank_reasons": extra_blank_reasons,
+                }
+
+        return {
+            "persisted_records": t2_records,
+            "persisted_booked": t2_booked,
+            "persisted_rate": t2_rate,
+            "persisted_blank_cells": t2_blanks,
+            "persisted_blank_reasons": extra_blank_reasons,
         }
 
     def _find_or_add_route_date_pair(self, ws, travel_date: date) -> Tuple[int, int]:
@@ -863,19 +1205,164 @@ class Task2ExcelEngine:
         ws.merge_cells(start_row=1, start_column=new_col, end_row=1, end_column=r_col)
         return new_col, r_col
 
+    def _append_future_service_row_to_route_sheet(
+        self,
+        ws,
+        bus: Dict[str, Any],
+        travel_date: date,
+        route_info: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """
+        Appends a verified future-date service that was absent from Task 1 onto its
+        individual route worksheet WITHOUT inventing or fabricating Task 1 snapshot metrics.
+        - Populates verified static identity & schedule context (Operator, Route, State, Km,
+          Model Type, Total Seats, Dep Point, Dep Time, Arr Point, Arr Time, Washroom, Bus Routes).
+        - Keeps Task 1 reference-date snapshot columns genuinely blank (Booking Time Col B,
+          Booked Seats Col G, Average Rate Col J, Basic Rate Col K, Actual Rate Col M).
+        - Writes exact mandatory dynamic formulas & number formats in Cols I (9), L (12), N (14), S (19).
+        """
+        from excel_utils import ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT
+        from rate_calculator import build_task1_row_formulas, calculate_running_hours_minutes, STATUS_VERIFIED
+
+        last_r = 2
+        for r in range(ws.max_row, 2, -1):
+            if any(ws.cell(r, c).value is not None for c in range(1, ws.max_column + 1)):
+                last_r = r
+                break
+        r_idx = max(3, last_r + 1)
+        ws.row_dimensions[r_idx].height = 20.0
+
+        r_meta = route_info or {}
+        op_val = str(bus.get("Operator") or "").strip()
+        route_val = bus.get("Route") or r_meta.get("display_route")
+        state_val = bus.get("State") or r_meta.get("state")
+        km_val = bus.get("Km") if bus.get("Km") is not None else r_meta.get("km")
+        model_val = bus.get("Model Type")
+        tot_seats = bus.get("Total Seats")
+        dep_pt = bus.get("Dep Point")
+        arr_pt = bus.get("Arr Point") if bus.get("Arr Point") is not None else bus.get("Arr point")
+        wash_val = bus.get("Washroom")
+        bus_routes_val = bus.get("Bus Routes")
+
+        # Parse verified Dep Time / Arr Time datetimes if present
+        dep_raw = bus.get("Dep Time")
+        arr_raw = bus.get("Arr Time")
+        dep_dt: Optional[datetime] = None
+        arr_dt: Optional[datetime] = None
+        if isinstance(dep_raw, datetime):
+            dep_dt = dep_raw
+        elif isinstance(dep_raw, str) and dep_raw.strip():
+            tm_s = _norm_time(dep_raw)
+            if tm_s and ":" in tm_s:
+                try:
+                    hh, mm = [int(x) for x in tm_s.split(":")[:2]]
+                    dep_dt = datetime(travel_date.year, travel_date.month, travel_date.day, hh, mm)
+                except ValueError:
+                    dep_dt = None
+
+        if isinstance(arr_raw, datetime):
+            arr_dt = arr_raw
+        elif isinstance(arr_raw, str) and arr_raw.strip():
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    arr_dt = datetime.strptime(arr_raw.strip()[:19], fmt)
+                    break
+                except ValueError:
+                    pass
+
+        if dep_dt is not None and arr_dt is not None:
+            _, dt_st = calculate_running_hours_minutes(dep_dt, arr_dt)
+            if dt_st != STATUS_VERIFIED:
+                dep_dt, arr_dt = None, None
+        else:
+            # Never store an orphan string or half-datetime pair in Cols P/R
+            if not isinstance(dep_dt, datetime) or not isinstance(arr_dt, datetime):
+                if isinstance(dep_dt, datetime) and arr_dt is None:
+                    pass
+                else:
+                    dep_dt, arr_dt = None, None
+
+        ws.cell(r_idx, 1, op_val).alignment = ALIGN_LEFT
+        # Col 2 (Booking Time): kept None so Task 1 reference-date metadata is NEVER fabricated
+        c2 = ws.cell(r_idx, 2, None)
+        c2.number_format = "mm-dd-yy"
+        c2.alignment = ALIGN_CENTER
+        ws.cell(r_idx, 3, route_val).alignment = ALIGN_LEFT
+        ws.cell(r_idx, 4, state_val).alignment = ALIGN_LEFT
+        c5 = ws.cell(r_idx, 5, km_val)
+        c5.number_format = "#,##0"
+        c5.alignment = ALIGN_RIGHT
+        ws.cell(r_idx, 6, model_val).alignment = ALIGN_LEFT
+
+        # Col 7 (Task 1 Booked Seats): None (never invented for future-only services)
+        c7 = ws.cell(r_idx, 7, None)
+        c7.number_format = "#,##0"
+        c7.alignment = ALIGN_RIGHT
+
+        # Col 8 (Total Seats): verified passenger capacity if available
+        c8 = ws.cell(r_idx, 8, int(tot_seats) if isinstance(tot_seats, (int, float)) and tot_seats > 0 else None)
+        c8.number_format = "#,##0"
+        c8.alignment = ALIGN_RIGHT
+
+        row_formulas = build_task1_row_formulas(r_idx)
+        c9 = ws.cell(r_idx, 9, row_formulas[9][0])
+        c9.number_format = row_formulas[9][1]
+        c9.alignment = ALIGN_RIGHT
+
+        # Cols 10, 11, 13 (Task 1 Average, Basic, Actual Rates): None (never invented)
+        for c_empty in (10, 11, 13):
+            ce = ws.cell(r_idx, c_empty, None)
+            ce.number_format = "#,##0"
+            ce.alignment = ALIGN_RIGHT
+
+        c12 = ws.cell(r_idx, 12, row_formulas[12][0])
+        c12.number_format = row_formulas[12][1]
+        c12.alignment = ALIGN_RIGHT
+
+        c14 = ws.cell(r_idx, 14, row_formulas[14][0])
+        c14.number_format = row_formulas[14][1]
+        c14.alignment = ALIGN_RIGHT
+
+        ws.cell(r_idx, 15, dep_pt).alignment = ALIGN_LEFT
+        c16 = ws.cell(r_idx, 16, dep_dt)
+        c16.number_format = "m/d/yy h:mm"
+        c16.alignment = ALIGN_CENTER
+
+        ws.cell(r_idx, 17, arr_pt).alignment = ALIGN_LEFT
+        c18 = ws.cell(r_idx, 18, arr_dt)
+        c18.number_format = "m/d/yy h:mm"
+        c18.alignment = ALIGN_CENTER
+
+        c19 = ws.cell(r_idx, 19, row_formulas[19][0])
+        c19.number_format = row_formulas[19][1]
+        c19.alignment = ALIGN_CENTER
+
+        ws.cell(r_idx, 20, wash_val).alignment = ALIGN_CENTER
+        ws.cell(r_idx, 21, bus_routes_val).alignment = ALIGN_LEFT
+
+        max_style_col = max(ws.max_column, 51)
+        for c_idx in range(1, max_style_col + 1):
+            cell = ws.cell(r_idx, c_idx)
+            cell.font = self.data_font
+            cell.border = self.thin_border
+
+        return r_idx
+
     def _update_route_sheet_data(
         self,
         sheet_name: str,
         listings: List[Dict[str, Any]],
         travel_date: date,
-    ) -> Dict[str, int]:
+        route_info: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """
-        Populates BOOKED and RATE values directly into route-specific worksheet date columns.
-        Matches only by (operator, departure time, departure point), then (operator, departure time).
-        Never overwrites an existing non-empty cell with None/blank.
+        Populates BOOKED and RATE values directly into route-specific worksheet date columns,
+        matching strictly by verified service identity (service_id, operator, dep_time,
+        dep_point, model_norm — Col 6, NOT Col 5 Km!) and appending verified future-date
+        services absent from Task 1 without inventing Task 1 snapshot metadata.
         """
         if sheet_name not in self.wb.sheetnames:
-            return {"matched": 0, "unmatched_count": 0}
+            return {"matched": 0, "new_rows_added": 0, "booked_filled": 0, "rate_filled": 0, "unmatched_count": 0, "ambiguous_count": 0, "ambiguous_reasons": []}
         ws = self.wb[sheet_name]
         d_iso = travel_date.strftime("%Y-%m-%d")
         cached_cols = self._route_date_col_cache.get((sheet_name, d_iso))
@@ -885,97 +1372,92 @@ class Task2ExcelEngine:
             booked_col, rate_col = self._find_or_add_route_date_pair(ws, travel_date)
             self._route_date_col_cache[(sheet_name, d_iso)] = (booked_col, rate_col)
 
+        from service_identity import (
+            RowCandidate,
+            reconcile_bus_to_row,
+            find_verified_physical_duplicates,
+            extract_source_service_id,
+            MATCH_AMBIGUOUS,
+        )
+
         cached_rs = self._route_sheet_index_cache.get(sheet_name)
         if cached_rs is not None:
-            exact_index, time_index, duplicate_linked_rows = cached_rs
+            candidates, duplicate_linked_rows = cached_rs
         else:
-            exact_index = {}
-            time_index = {}
-            duplicate_linked_rows = {}
-            rows_by_op: Dict[str, List[Tuple[int, str, str]]] = {}
+            candidates = []
             for r in range(3, ws.max_row + 1):
                 op = ws.cell(r, 1).value
-                if op:
+                if op and str(op).strip():
                     op_n = _norm(op)
+                    # CRITICAL FIX: Column 6 is Model Type (Column 5 is integer Km!)
+                    model_n = _norm(ws.cell(r, 6).value)
                     dp_pt = _norm(ws.cell(r, 15).value)
                     dp_tm = _norm_time(ws.cell(r, 16).value)
-                    exact_index.setdefault((op_n, dp_tm, dp_pt), []).append(r)
-                    time_index.setdefault((op_n, dp_tm), []).append(r)
-                    rows_by_op.setdefault(op_n, []).append((r, dp_tm, dp_pt))
+                    row_sids = self._route_sheet_row_sids.get((sheet_name, r), ())
+                    primary_sid = row_sids[0] if row_sids else ""
+                    candidates.append(
+                        RowCandidate(
+                            row_idx=r,
+                            operator_norm=op_n,
+                            dep_time=dp_tm,
+                            dep_point=dp_pt,
+                            model_norm=model_n,
+                            service_id=primary_sid,
+                            service_ids=row_sids,
+                        )
+                    )
+            duplicate_linked_rows = find_verified_physical_duplicates(candidates)
+            self._route_sheet_index_cache[sheet_name] = (candidates, duplicate_linked_rows)
 
-            for op_group in rows_by_op.values():
-                if len(op_group) < 2:
-                    continue
-                for i in range(len(op_group)):
-                    r1, tm1, pt1 = op_group[i]
-                    for j in range(i + 1, len(op_group)):
-                        r2, tm2, pt2 = op_group[j]
-                        is_dup = False
-                        if tm1 and tm1 == tm2 and pt1 and pt1 == pt2:
-                            is_dup = True
-                        elif tm1 and tm2:
-                            try:
-                                m1 = int(tm1.split(":")[0]) * 60 + int(tm1.split(":")[1])
-                                m2 = int(tm2.split(":")[0]) * 60 + int(tm2.split(":")[1])
-                                if abs(m1 - m2) <= 30:
-                                    is_dup = True
-                            except Exception:
-                                pass
-                        if is_dup:
-                            duplicate_linked_rows.setdefault(r1, []).append(r2)
-                            duplicate_linked_rows.setdefault(r2, []).append(r1)
-
-            self._route_sheet_index_cache[sheet_name] = (exact_index, time_index, duplicate_linked_rows)
+        active_sids_on_date = {
+            s for b in listings if (s := extract_source_service_id(b))
+        }
 
         used_rows = set()
         matched_count = 0
+        new_rows_added = 0
+        booked_filled = 0
+        rate_filled = 0
         unmatched_count = 0
+        ambiguous_count = 0
+        ambiguous_reasons: List[str] = []
+
         for bus in listings:
-            op_norm = _norm(bus.get("Operator"))
-            tm_norm = _norm_time(bus.get("Dep Time"))
-            pt_norm = _norm(bus.get("Dep Point"))
+            bid = extract_source_service_id(bus)
+            match_res = reconcile_bus_to_row(
+                bus,
+                candidates,
+                used_rows,
+                active_date_service_ids=active_sids_on_date,
+            )
+            target_row = match_res.row_idx
 
-            target_row = None
-            if op_norm and tm_norm:
-                k_exact = (op_norm, tm_norm, pt_norm)
-                k_time = (op_norm, tm_norm)
-
-                for cand in exact_index.get(k_exact, []):
-                    if cand not in used_rows:
-                        target_row = cand
-                        break
-                if target_row is None:
-                    for cand in time_index.get(k_time, []):
-                        if cand not in used_rows:
-                            target_row = cand
-                            break
-
-            # Boarding point match
-            if target_row is None and (bus.get("bp_times") or bus.get("bp_list")):
-                bp_times = bus.get("bp_times") or set()
-                bp_list = bus.get("bp_list") or []
-                for pt, tm in bp_list:
-                    pt_n = _norm(pt)
-                    tm_n = _norm_time(tm)
-                    if tm_n:
-                        for cand in exact_index.get((op_norm, tm_n, pt_n), []):
-                            if cand not in used_rows:
-                                target_row = cand
-                                break
-                    if target_row is not None:
-                        break
-                if target_row is None:
-                    for tm in sorted(bp_times):
-                        for cand in time_index.get((op_norm, tm), []):
-                            if cand not in used_rows:
-                                target_row = cand
-                                break
-                        if target_row is not None:
-                            break
+            if match_res.status == MATCH_AMBIGUOUS:
+                ambiguous_count += 1
+                unmatched_count += 1
+                op_s = bus.get("Operator") or ""
+                tm_s = _norm_time(bus.get("Dep Time"))
+                ambiguous_reasons.append(
+                    f"ROUTE_SHEET_AMBIGUOUS ({match_res.reason}): {op_s} (sid={bid or 'N/A'}, dep_time={tm_s or 'N/A'}, dep_point={bus.get('Dep Point') or 'N/A'})"
+                )
+                continue
 
             if target_row is None:
-                unmatched_count += 1
+                # Future-date-only services absent from Task 1 are preserved in TASK2_BOOKED_RATE
+                # and NOT appended to individual route sheets with blank Task 1 columns (B, G, J, K, M).
                 continue
+            else:
+                if bid:
+                    prev_sids = self._route_sheet_row_sids.get((sheet_name, target_row), ())
+                    if bid not in prev_sids:
+                        new_sids = prev_sids + (bid,)
+                        self._route_sheet_row_sids[(sheet_name, target_row)] = new_sids
+                        for c_cand in candidates:
+                            if c_cand.row_idx == target_row:
+                                if not c_cand.service_id:
+                                    c_cand.service_id = bid
+                                c_cand.service_ids = new_sids
+                                break
 
             used_rows.add(target_row)
             matched_count += 1
@@ -985,33 +1467,61 @@ class Task2ExcelEngine:
 
             cell_b = ws.cell(target_row, booked_col)
             cell_r = ws.cell(target_row, rate_col)
-            if booked_val is not None and not (cell_b.data_type == "f" or (cell_b.value and str(cell_b.value).startswith("="))):
-                cell_b.value = booked_val
-                cell_b.alignment = ALIGN_RIGHT
-                cell_b.number_format = "#,##0"
-            if rate_val is not None and not (cell_r.data_type == "f" or (cell_r.value and str(cell_r.value).startswith("="))):
-                cell_r.value = rate_val
-                cell_r.alignment = ALIGN_RIGHT
-                cell_r.number_format = "#,##0"
+            is_b_formula = cell_b.data_type == "f" or (cell_b.value and str(cell_b.value).startswith("="))
+            is_r_formula = cell_r.data_type == "f" or (cell_r.value and str(cell_r.value).startswith("="))
 
-            # Populate duplicate linked rows in route sheet (BOOKED & RATE columns only; never overwrite Task 1 Cols J/K)
+            # Snapshot consistency (Defect 6): never mix historical BOOKED with current RATE
+            if not is_b_formula:
+                if booked_val is not None:
+                    cell_b.value = booked_val
+                    cell_b.alignment = ALIGN_RIGHT
+                    cell_b.number_format = "#,##0"
+                    booked_filled += 1
+                else:
+                    cell_b.value = None
+            if not is_r_formula:
+                if rate_val is not None:
+                    cell_r.value = rate_val
+                    cell_r.alignment = ALIGN_RIGHT
+                    cell_r.number_format = "#,##0"
+                    rate_filled += 1
+                else:
+                    cell_r.value = None
+
+            # Populate duplicate linked rows ONLY when verified identical physical service_id
             if target_row in duplicate_linked_rows:
                 for d_row in duplicate_linked_rows[target_row]:
                     if d_row not in used_rows:
                         used_rows.add(d_row)
                         d_b = ws.cell(d_row, booked_col)
                         d_r = ws.cell(d_row, rate_col)
-                        if booked_val is not None and not (d_b.data_type == "f" or (d_b.value and str(d_b.value).startswith("="))):
-                            d_b.value = booked_val
-                            d_b.alignment = ALIGN_RIGHT
-                            d_b.number_format = "#,##0"
-                        if rate_val is not None and not (d_r.data_type == "f" or (d_r.value and str(d_r.value).startswith("="))):
-                            d_r.value = rate_val
-                            d_r.alignment = ALIGN_RIGHT
-                            d_r.number_format = "#,##0"
+                        if not (d_b.data_type == "f" or (d_b.value and str(d_b.value).startswith("="))):
+                            if booked_val is not None:
+                                d_b.value = booked_val
+                                d_b.alignment = ALIGN_RIGHT
+                                d_b.number_format = "#,##0"
+                                booked_filled += 1
+                            else:
+                                d_b.value = None
+                        if not (d_r.data_type == "f" or (d_r.value and str(d_r.value).startswith("="))):
+                            if rate_val is not None:
+                                d_r.value = rate_val
+                                d_r.alignment = ALIGN_RIGHT
+                                d_r.number_format = "#,##0"
+                                rate_filled += 1
+                            else:
+                                d_r.value = None
                         matched_count += 1
 
-        return {"matched": matched_count, "unmatched_count": unmatched_count}
+        return {
+            "matched": matched_count,
+            "new_rows_added": new_rows_added,
+            "booked_filled": booked_filled,
+            "rate_filled": rate_filled,
+            "unmatched_count": unmatched_count,
+            "ambiguous_count": ambiguous_count,
+            "ambiguous_reasons": ambiguous_reasons,
+        }
 
     def has_blank_cells_for_route_date(self, route_info: Dict[str, Any], travel_date: date) -> bool:
         """Returns True if the route-date has no data or any blank BOOKED/RATE cells in TASK2_BOOKED_RATE."""

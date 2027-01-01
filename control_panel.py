@@ -79,7 +79,7 @@ def load_panel_config() -> Dict[str, Any]:
         if res.task2_effective_start_date
         else ""
     )
-    default_t3_start = TASK3_DEFAULT_START.strftime("%Y-%m-%d")
+    default_t3_start = res.reporting_period_start.strftime("%Y-%m-%d")
     defaults = {
         "selected_task": "TASK1",
         "task1_date": default_t1,
@@ -114,8 +114,9 @@ def load_panel_config() -> Dict[str, Any]:
     elif defaults.get("task2_start_date") not in t2_avail_strs:
         defaults["task2_start_date"] = default_t2_start
 
-    # Permanently pin Task 3 start date to fixed reporting period start (01-Dec-2026)
-    defaults["task3_start_date"] = TASK3_DEFAULT_START.strftime("%Y-%m-%d")
+    # Align Task 3 start date with resolved reporting period start (preserves 01-Dec-2026 during 01-15 Dec,
+    # automatically rolls to 16-Dec-2026 and future half-months thereafter)
+    defaults["task3_start_date"] = res.reporting_period_start.strftime("%Y-%m-%d")
 
     return defaults
 
@@ -152,7 +153,7 @@ class RedBusControlPanel(tk.Tk):
 
         self._apply_styles()
         self._build_ui()
-        self._refresh_kpi_cards()
+        self._on_task_changed()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _apply_styles(self):
@@ -231,6 +232,18 @@ class RedBusControlPanel(tk.Tk):
         self.notebook.add(self.tab_settings, text="  ⚙️ Settings & Paths  ")
         self._build_settings_tab()
 
+        # Tab 7: Isolated Data Integrity Audit Module (Phase I)
+        try:
+            from audit_panel_tab import DataIntegrityTab
+            self.tab_integrity = DataIntegrityTab(
+                self.notebook,
+                project_dir=os.path.dirname(os.path.abspath(__file__)),
+                log_callback=self._log_msg,
+            )
+            self.notebook.add(self.tab_integrity, text="  🛡️ Data Integrity Audit  ")
+        except Exception as _audit_tab_exc:
+            print(f"[ControlPanel Warning] Data Integrity tab unavailable: {_audit_tab_exc}")
+
     def _build_dashboard_tab(self):
         # Controls Frame (Task Selection & Date Selectors)
         ctrl_card = ttk.Frame(self.tab_dashboard, style="Card.TFrame", padding=15)
@@ -293,8 +306,12 @@ class RedBusControlPanel(tk.Tk):
         self.lbl_t3_end = ttk.Label(self.date_row, text="End Date (Inclusive):", font=("Segoe UI", 10, "bold"), background=self.bg_card)
         self.lbl_t3_end_val = ttk.Label(self.date_row, text=f"{res.task3_end_date.strftime('%d-%b-%Y')} (Fixed End Date)", font=("Segoe UI", 10), foreground="#0369A1", background=self.bg_card)
 
-        # Schedule periodic IST midnight-rollover check (every 60s when idle)
-        self.after(60000, self._check_midnight_rollover)
+        # Snapshot-load guard: record disk hashes of core production modules at Control Panel startup
+        # so any on-disk code update blocks execution until Control Panel is restarted.
+        self._startup_module_hashes = self._snapshot_production_module_hashes()
+
+        # Schedule single periodic IST midnight-rollover check (prevent duplicate timers)
+        self._midnight_timer_id = self.after(60000, self._check_midnight_rollover)
 
         # Headless option
         self.headless_var = tk.BooleanVar(value=self.config_data.get("headless", True))
@@ -313,8 +330,6 @@ class RedBusControlPanel(tk.Tk):
 
         self.btn_resume = ttk.Button(btn_row, text="🔄  RESUME FROM CHECKPOINT", command=self._resume_automation)
         self.btn_resume.pack(side=tk.LEFT, padx=10, ipady=5)
-
-        self._on_task_changed()
 
         # KPI Metrics Cards Row
         kpi_row = ttk.Frame(self.tab_dashboard)
@@ -375,6 +390,63 @@ class RedBusControlPanel(tk.Tk):
 
         self.txt_log = scrolledtext.ScrolledText(log_card, height=12, font=("Consolas", 9), bg="#0F172A", fg="#F8FAFC", insertbackground="white")
         self.txt_log.pack(fill=tk.BOTH, expand=True)
+
+    @staticmethod
+    def _snapshot_production_module_hashes() -> Dict[str, str]:
+        import hashlib
+        core_files = (
+            "control_panel.py",
+            "config.py",
+            "config_task2.py",
+            "config_task3.py",
+            "paths.py",
+            "service_identity.py",
+            "rate_calculator.py",
+            "crawler_task1.py",
+            "crawler_task2.py",
+            "excel_engine_task1.py",
+            "excel_engine_task2.py",
+            "excel_engine_task3.py",
+            "runner_task1.py",
+            "runner_task2.py",
+            "runner_task3.py",
+            "validation_pipeline.py",
+            "website_verifier.py",
+            "publication_gate.py",
+            "redbus_store.py",
+            "pipeline_orchestrator.py",
+        )
+        hashes: Dict[str, str] = {}
+        for fname in core_files:
+            fpath = os.path.join(PROJECT_DIR, fname)
+            if os.path.isfile(fpath):
+                with open(fpath, "rb") as fh:
+                    hashes[fname] = hashlib.sha256(fh.read()).hexdigest()
+            else:
+                hashes[fname] = "MISSING_ON_DISK"
+        # Also track top-level production .py files to detect newly introduced modules
+        try:
+            for entry in sorted(os.listdir(PROJECT_DIR)):
+                if entry.endswith(".py") and entry not in hashes:
+                    fpath = os.path.join(PROJECT_DIR, entry)
+                    if os.path.isfile(fpath):
+                        with open(fpath, "rb") as fh:
+                            hashes[entry] = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            pass
+        return hashes
+
+    def _find_stale_loaded_modules(self) -> List[str]:
+        current = self._snapshot_production_module_hashes()
+        startup = getattr(self, "_startup_module_hashes", {})
+        stale: List[str] = []
+        for fname, start_hash in startup.items():
+            if current.get(fname) != start_hash:
+                stale.append(fname)
+        for fname in current:
+            if fname not in startup:
+                stale.append(f"{fname} (new)")
+        return stale
 
     def _build_task1_tab(self):
         ttk.Label(self.tab_task1, text="Task 1: Bus Listing Collection (Single Travel Date)", font=("Segoe UI", 12, "bold")).pack(anchor=tk.W, pady=(0, 5))
@@ -556,7 +628,7 @@ class RedBusControlPanel(tk.Tk):
                 t2_s = datetime.strptime(self.cbo_t2_start.get(), "%Y-%m-%d").date()
                 target_wb = get_final_workbook_path(t2_s)
             except Exception:
-                target_wb = DESKTOP_DIR / "Master_Bus_Route_Analysis_27Oct2026.xlsx"
+                target_wb = get_final_workbook_path(resolve_date_config().collection_date)
             if hasattr(self, 'lbl_output_target'):
                 self.lbl_output_target.configure(text=f"Designated Final Workbook: {target_wb}")
         elif t == "ALL":
@@ -588,25 +660,35 @@ class RedBusControlPanel(tk.Tk):
     def _refresh_kpi_cards(self):
         t = self.task_var.get()
         if t == "TASK1":
-            chk_path = os.path.join(PROJECT_DIR, "checkpoint_20261023_to_20261030.json")
-            if os.path.exists(chk_path):
+            t1_d_str = self.cbo_t1_date.get() if hasattr(self, "cbo_t1_date") else resolve_date_config().task1_default_date.strftime("%Y-%m-%d")
+            try:
+                t1_d = datetime.strptime(t1_d_str, "%Y-%m-%d").date()
+            except Exception:
+                t1_d = resolve_date_config().task1_default_date
+            c_tag = resolve_date_config().collection_date.strftime("%Y%m%d")
+            db1 = os.path.join(PROJECT_DIR, f"task1_checkpoint_{t1_d.strftime('%Y%m%d')}_c{c_tag}.db")
+            if os.path.exists(db1):
                 try:
-                    with open(chk_path, "r", encoding="utf-8") as f:
-                        d = json.load(f)
-                    c_keys = d.get("completed_keys", [])
-                    recs = d.get("records", [])
-                    self.kpi_completed.configure(text=str(len(c_keys)))
-                    self.kpi_pending.configure(text=str(max(0, 320 - len(c_keys))))
-                    self.kpi_buses.configure(text=str(sum(r.get("buses_collected", 0) for r in recs)))
-                    self.kpi_layouts.configure(text=str(sum(r.get("verified_seat_layouts", 0) for r in recs)))
+                    import sqlite3
+                    c = sqlite3.connect(db1, timeout=5.0)
+                    rows = c.execute("SELECT status, audit_json FROM task1_routes").fetchall()
+                    c.close()
+                    comp = sum(1 for st, _ in rows if st in ("SUCCESS", "NO_LISTINGS"))
+                    buses = sum((json.loads(aj).get("buses_collected", 0) if aj else 0) for _, aj in rows)
+                    layouts = sum((json.loads(aj).get("verified_seat_layouts", 0) if aj else 0) for _, aj in rows)
+                    self.kpi_completed.configure(text=str(comp))
+                    self.kpi_pending.configure(text=str(max(0, 40 - comp)))
+                    self.kpi_buses.configure(text=str(buses))
+                    self.kpi_layouts.configure(text=str(layouts))
                 except Exception:
                     pass
         elif t == "TASK2":
-            t2_s_str = self.cbo_t2_start.get() if hasattr(self, "cbo_t2_start") else "2026-10-27"
+            res_d = resolve_date_config()
+            t2_s_str = self.cbo_t2_start.get() if hasattr(self, "cbo_t2_start") else res_d.collection_date.strftime("%Y-%m-%d")
             try:
                 t2_s = datetime.strptime(t2_s_str, "%Y-%m-%d").date()
             except Exception:
-                t2_s = TASK2_DEFAULT_START
+                t2_s = res_d.task2_effective_start_date or TASK2_DEFAULT_START
             chk_name = f"task2_checkpoint_{t2_s.strftime('%Y%m%d')}_to_{TASK2_HARD_END_DATE.strftime('%Y%m%d')}.json"
             chk_path = os.path.join(PROJECT_DIR, chk_name)
             if os.path.exists(chk_path):
@@ -685,6 +767,18 @@ class RedBusControlPanel(tk.Tk):
 
     def _start_automation(self):
         if self.is_running:
+            return
+
+        # Pre-run stale-module guard: block execution if disk modules changed since Control Panel launch
+        stale_mods = self._find_stale_loaded_modules()
+        if stale_mods:
+            msg = (
+                "Loaded production modules differ from approved disk versions:\n"
+                + ", ".join(stale_mods)
+                + "\n\nPlease restart the Control Panel before running."
+            )
+            self._log_msg(f"[STALE MODULE BLOCKED] {', '.join(stale_mods)}")
+            messagebox.showerror("Restart Required — Stale Modules Loaded", msg)
             return
 
         # Automatically refresh IST date selectors before every execution (handles midnight rollover / multi-day runs)
@@ -795,7 +889,7 @@ class RedBusControlPanel(tk.Tk):
                 t2_s_date = datetime.strptime(t2_s_str, "%Y-%m-%d").date()
                 runner = Task2Runner(
                     start_date=t2_s_date,
-                    end_date=TASK2_HARD_END_DATE,
+                    end_date=res_dates.task2_end_date,
                     task1_ref_date=t2_s_date,
                     headless=headless,
                     output_desktop_file=str(get_final_workbook_path(t2_s_date)),
@@ -807,15 +901,15 @@ class RedBusControlPanel(tk.Tk):
                 res = asyncio.run(runner.run())
             elif task_type == "ALL":
                 from pipeline_orchestrator import PipelineOrchestrator
-                t1_d_str = task1_date_str or "2026-11-17"
-                t2_s_str = task2_start_str or TASK2_DEFAULT_START.strftime("%Y-%m-%d")
-                t3_s_str = task3_start_str or "2026-11-17"
+                t1_d_str = task1_date_str or res_dates.task1_default_date.strftime("%Y-%m-%d")
+                t2_s_str = task2_start_str or (res_dates.task2_effective_start_date or res_dates.reporting_period_start).strftime("%Y-%m-%d")
+                t3_s_str = task3_start_str or res_dates.reporting_period_start.strftime("%Y-%m-%d")
                 orch = PipelineOrchestrator(
                     task1_date=datetime.strptime(t1_d_str, "%Y-%m-%d").date(),
                     task2_start_date=datetime.strptime(t2_s_str, "%Y-%m-%d").date(),
-                    task2_end_date=TASK2_HARD_END_DATE,
+                    task2_end_date=res_dates.task2_end_date,
                     task3_start_date=datetime.strptime(t3_s_str, "%Y-%m-%d").date(),
-                    task3_end_date=TASK3_HARD_END_DATE,
+                    task3_end_date=res_dates.task3_end_date,
                     headless=headless,
                     progress_callback=self._on_progress_update,
                     stop_event=self.stop_event,
@@ -823,9 +917,10 @@ class RedBusControlPanel(tk.Tk):
                 res = asyncio.run(orch.run())
             else:
                 from runner_task3 import Task3Runner
+                t3_s = datetime.strptime(task3_start_str, "%Y-%m-%d").date() if task3_start_str else res_dates.reporting_period_start
                 runner = Task3Runner(
-                    start_date=TASK3_DEFAULT_START,
-                    end_date=TASK3_HARD_END_DATE,
+                    start_date=t3_s,
+                    end_date=res_dates.task3_end_date,
                     progress_callback=self._on_progress_update,
                     stop_event=self.stop_event,
                 )
@@ -885,16 +980,32 @@ class RedBusControlPanel(tk.Tk):
                 messagebox.showinfo("Automation Paused", "Process paused safely. You can resume anytime.")
             else:
                 is_full_success = isinstance(res_or_err, dict) and res_or_err.get("success", False)
+                pub_info = res_or_err.get("publication") if isinstance(res_or_err, dict) else None
+                pub_ok = (
+                    bool(pub_info.get("published"))
+                    if isinstance(pub_info, dict)
+                    else (bool(res_or_err.get("published")) if isinstance(res_or_err, dict) and "published" in res_or_err else is_full_success)
+                )
+                final_wb = (
+                    (res_or_err.get("final_workbook") or res_or_err.get("output_desktop") or res_or_err.get("output_path") or "")
+                    if isinstance(res_or_err, dict)
+                    else ""
+                )
                 if is_full_success:
                     self.lbl_exec_status.configure(text="STATUS: COMPLETED SUCCESSFULLY", foreground="#16A34A")
                     self._log_msg(f"Automation finished successfully: {res_or_err}")
-                    messagebox.showinfo("Automation Finished", "Execution completed successfully!\nAll routes and records verified.")
+                    messagebox.showinfo("Automation Finished", f"Execution completed successfully!\nAll routes and records verified.\n\nFile: {final_wb}")
                 else:
                     self.lbl_exec_status.configure(text="STATUS: INCOMPLETE / ATTENTION NEEDED", foreground="#EA580C")
                     self._log_msg(f"Automation finished with unverified/incomplete items: {res_or_err}")
                     comp = res_or_err.get("completed_combos") or res_or_err.get("completed_routes", 0) if isinstance(res_or_err, dict) else 0
                     tot = res_or_err.get("total_combos") or res_or_err.get("total_routes", 0) if isinstance(res_or_err, dict) else 0
-                    messagebox.showwarning("Execution Incomplete", f"Automation finished with incomplete or unverified items ({comp}/{tot} complete).\nCheck PROCESSING_STATUS for details.")
+                    pub_note = (
+                        f"\nExcel file published:\n{final_wb}"
+                        if pub_ok and final_wb
+                        else f"\nExcel NOT published ({(pub_info or {}).get('status', 'VALIDATION_FAILED')}): {(pub_info or {}).get('error', 'Check PROCESSING_STATUS')}"
+                    )
+                    messagebox.showwarning("Execution Incomplete", f"Automation finished with incomplete or unverified items ({comp}/{tot} complete).{pub_note}")
         else:
             self.lbl_exec_status.configure(text="STATUS: FAILED / ERROR", foreground="#DC2626")
             self._log_msg(f"ERROR during execution: {res_or_err}")
@@ -904,7 +1015,15 @@ class RedBusControlPanel(tk.Tk):
         self._load_recent_audit_table()
 
     def _open_master_workbook(self):
-        wb_path = resolve_workbook_path(self.config_data.get("master_workbook", ""))
+        from config import get_india_today
+        t1_str = self.config_data.get("task1_date", "")
+        try:
+            ref_d = datetime.strptime(t1_str, "%Y-%m-%d").date() if t1_str else get_india_today()
+        except ValueError:
+            ref_d = get_india_today()
+        wb_path = str(get_final_workbook_path(ref_d))
+        if not os.path.exists(wb_path):
+            wb_path = resolve_workbook_path(self.config_data.get("master_workbook", ""))
         if os.path.exists(wb_path):
             try:
                 os.startfile(wb_path)
@@ -915,7 +1034,16 @@ class RedBusControlPanel(tk.Tk):
 
     def _open_task3_workbook(self):
         from config_task3 import get_task3_output_filename
-        t3_path = str(DESKTOP_DIR / get_task3_output_filename(TASK3_DEFAULT_START, TASK3_HARD_END_DATE))
+        res_d = resolve_date_config()
+        try:
+            t3_s = datetime.strptime(self.config_data.get("task3_start_date", ""), "%Y-%m-%d").date()
+        except ValueError:
+            t3_s = res_d.reporting_period_start
+        try:
+            t3_e = datetime.strptime(self.config_data.get("task3_end_date", ""), "%Y-%m-%d").date()
+        except ValueError:
+            t3_e = res_d.reporting_period_end
+        t3_path = str(DESKTOP_DIR / get_task3_output_filename(t3_s, t3_e))
         if os.path.exists(t3_path):
             try:
                 os.startfile(t3_path)

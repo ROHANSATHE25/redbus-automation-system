@@ -4,6 +4,8 @@ Centralized date-resolution mechanism (Asia/Kolkata) and authoritative 40 route 
 (20 onward, 20 return), plus browser scraping parameters.
 """
 
+import calendar
+import os
 import sys
 sys.dont_write_bytecode = True
 
@@ -18,17 +20,68 @@ except Exception:
     IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
 # ============================================================================
-# CENTRALIZED DECEMBER 2026 DATE WINDOW CONFIGURATION
-# Future date extensions only need to be updated here.
+# PERMANENT CENTRALIZED DYNAMIC DATE-WINDOW ENGINE (Asia/Kolkata)
+# - Preserves the approved 01–15 Dec 2026 reporting window and historical data.
+# - Automatically transitions to 16–31 Dec 2026 and all subsequent half-month
+#   reporting periods (1–15 and 16–month_end, including leap years & year-end)
+#   without annual or monthly manual code edits.
+# - Supports explicit env overrides (REDBUS_REPORTING_START_DATE,
+#   REDBUS_REPORTING_END_DATE, REDBUS_WINDOW_MODE=dynamic|fixed).
 # ============================================================================
 TASK1_WINDOW_MIN_DATE = date(2026, 12, 1)
 TASK1_WINDOW_MAX_DATE = date(2026, 12, 30)
 
 TASK2_WINDOW_MIN_DATE = date(2026, 12, 1)
-TASK2_WINDOW_END_DATE = date(2026, 12, 15)  # Fixed end date; never auto-extended
+TASK2_WINDOW_END_DATE = date(2026, 12, 15)  # Approved initial period end; dynamic mode rolls automatically after expiry
 
 TASK3_WINDOW_MIN_DATE = date(2026, 12, 1)
 TASK3_WINDOW_END_DATE = TASK2_WINDOW_END_DATE
+
+MIN_VALID_OPERATIONAL_DATE = date(2020, 1, 1)
+MAX_VALID_OPERATIONAL_DATE = date(2100, 12, 31)
+
+
+def _parse_optional_iso_date(val: Optional[str]) -> Optional[date]:
+    if not val or not str(val).strip():
+        return None
+    try:
+        return datetime.strptime(str(val).strip()[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def resolve_reporting_period(
+    reference_date: date,
+    window_mode: Optional[str] = None,
+    start_override: Optional[date] = None,
+    end_override: Optional[date] = None,
+) -> Tuple[date, date]:
+    """
+    Resolves the authoritative semi-monthly reporting period for `reference_date`:
+    - Explicit overrides (args or REDBUS_REPORTING_START_DATE / REDBUS_REPORTING_END_DATE)
+      take highest precedence.
+    - `fixed` mode preserves legacy 01–15 Dec 2026 bounds.
+    - `dynamic` mode (permanent default):
+        * Days 1..15  -> (YYYY-MM-01, YYYY-MM-15)
+        * Days 16..EOM -> (YYYY-MM-16, YYYY-MM-<month_last_day>) (leap-year & year-end safe)
+    """
+    env_start = _parse_optional_iso_date(os.getenv("REDBUS_REPORTING_START_DATE"))
+    env_end = _parse_optional_iso_date(os.getenv("REDBUS_REPORTING_END_DATE"))
+    eff_start = start_override or env_start
+    eff_end = end_override or env_end
+    if eff_start and eff_end:
+        if eff_start > eff_end:
+            raise ValueError(f"Reporting period start {eff_start} cannot be after end {eff_end}")
+        return (eff_start, eff_end)
+
+    mode = (window_mode or os.getenv("REDBUS_WINDOW_MODE") or "dynamic").strip().lower()
+    if mode == "fixed":
+        return (TASK2_WINDOW_MIN_DATE, TASK2_WINDOW_END_DATE)
+
+    last_day = calendar.monthrange(reference_date.year, reference_date.month)[1]
+    if reference_date.day <= 15:
+        return (date(reference_date.year, reference_date.month, 1), date(reference_date.year, reference_date.month, 15))
+    return (date(reference_date.year, reference_date.month, 16), date(reference_date.year, reference_date.month, last_day))
 
 
 def get_india_now(now_override: Optional[datetime] = None) -> datetime:
@@ -82,54 +135,105 @@ class DateResolution:
     task3_end_date: date
     task3_active_dates: Tuple[date, ...]
 
+    # Centralized dynamic reporting period metadata
+    reporting_period_start: date = TASK2_WINDOW_MIN_DATE
+    reporting_period_end: date = TASK2_WINDOW_END_DATE
+    window_mode: str = "dynamic"
+    timezone_name: str = "Asia/Kolkata"
+
+    def to_metadata_dict(self) -> Dict[str, Any]:
+        """Serializable snapshot of resolved run dates for checkpoint/manifest persistence."""
+        return {
+            "collection_date": self.collection_date.isoformat(),
+            "snapshot_timestamp": self.snapshot_timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+            "snapshot_id": self.snapshot_id,
+            "timezone": self.timezone_name,
+            "window_mode": self.window_mode,
+            "reporting_period_start": self.reporting_period_start.isoformat(),
+            "reporting_period_end": self.reporting_period_end.isoformat(),
+            "task1_default_date": self.task1_default_date.isoformat(),
+            "task2_effective_start_date": self.task2_effective_start_date.isoformat() if self.task2_effective_start_date else None,
+            "task2_end_date": self.task2_end_date.isoformat(),
+            "task3_effective_start_date": self.task3_effective_start_date.isoformat() if self.task3_effective_start_date else None,
+            "task3_end_date": self.task3_end_date.isoformat(),
+        }
+
 
 def resolve_date_config(
     now_override: Optional[datetime] = None,
     collection_date_override: Optional[date] = None,
+    window_mode: Optional[str] = None,
+    reporting_start_override: Optional[date] = None,
+    reporting_end_override: Optional[date] = None,
 ) -> DateResolution:
     """
-    Single centralized date-resolution mechanism for all tasks.
+    Single centralized date-resolution mechanism for all tasks (Asia/Kolkata).
     Refreshed at startup, before execution, and on midnight rollover.
+    Preserves the approved 01–15 Dec 2026 reporting window and automatically
+    rolls to 16–31 Dec 2026 and subsequent half-month periods after expiry.
     """
     now_ist = get_india_now(now_override)
     today_ist = collection_date_override or now_ist.date()
     snapshot_id = f"SNAP_{now_ist.strftime('%Y%m%d_%H%M%S')}"
+    eff_mode = (window_mode or os.getenv("REDBUS_WINDOW_MODE") or "dynamic").strip().lower()
 
-    # Task 1: min(1 Dec 2026) .. max(30 Dec 2026); active dates start at max(today_ist, 1 Dec)
-    t1_eff_start = max(today_ist, TASK1_WINDOW_MIN_DATE)
-    t1_expired = t1_eff_start > TASK1_WINDOW_MAX_DATE
-    t1_avail = () if t1_expired else _date_range_tuple(t1_eff_start, TASK1_WINDOW_MAX_DATE)
-    t1_default = min(max(today_ist, TASK1_WINDOW_MIN_DATE), TASK1_WINDOW_MAX_DATE)
+    period_start, period_end = resolve_reporting_period(
+        reference_date=today_ist,
+        window_mode=eff_mode,
+        start_override=reporting_start_override,
+        end_override=reporting_end_override,
+    )
 
-    # Task 2: max(today_ist, 1 Dec 2026) .. fixed 15 Dec 2026
-    t2_eff_start_raw = max(today_ist, TASK2_WINDOW_MIN_DATE)
-    t2_expired = t2_eff_start_raw > TASK2_WINDOW_END_DATE
+    if eff_mode == "fixed":
+        t1_min = TASK1_WINDOW_MIN_DATE
+        t1_max = TASK1_WINDOW_MAX_DATE
+        t1_eff_start = max(today_ist, t1_min)
+        t1_expired = t1_eff_start > t1_max
+        t1_avail = () if t1_expired else _date_range_tuple(t1_eff_start, t1_max)
+        t1_default = min(max(today_ist, t1_min), t1_max)
+    else:
+        # Dynamic rolling mode: no expired defaults, 30-day forward Task 1 horizon
+        t1_min = period_start
+        t1_max = max(period_end, today_ist + timedelta(days=29))
+        if today_ist >= date(2026, 12, 1) and today_ist <= date(2026, 12, 15):
+            # Exact continuity with approved Dec 2026 Task 1 horizon (through 30 Dec 2026)
+            t1_max = max(TASK1_WINDOW_MAX_DATE, period_end)
+        t1_eff_start = max(today_ist, t1_min)
+        t1_expired = False
+        t1_avail = _date_range_tuple(t1_eff_start, t1_max)
+        t1_default = today_ist
+
+    # Task 2: max(today_ist, period_start) .. period_end
+    t2_eff_start_raw = max(today_ist, period_start)
+    t2_expired = t2_eff_start_raw > period_end
     t2_eff_start = None if t2_expired else t2_eff_start_raw
-    t2_active = () if t2_expired else _date_range_tuple(t2_eff_start_raw, TASK2_WINDOW_END_DATE)
+    t2_active = () if t2_expired else _date_range_tuple(t2_eff_start_raw, period_end)
 
-    # Task 3: aligned with Task 2 active window (1 Dec .. 15 Dec 2026)
-    t3_eff_start_raw = max(today_ist, TASK3_WINDOW_MIN_DATE)
-    t3_expired = t3_eff_start_raw > TASK3_WINDOW_END_DATE
-    t3_eff_start = None if t3_expired else t3_eff_start_raw
-    t3_active = () if t3_expired else _date_range_tuple(t3_eff_start_raw, TASK3_WINDOW_END_DATE)
+    # Task 3: cumulative reporting period (period_start .. period_end)
+    t3_eff_start = period_start
+    t3_active = _date_range_tuple(period_start, period_end)
 
     return DateResolution(
         collection_date=today_ist,
         snapshot_timestamp=now_ist,
         snapshot_id=snapshot_id,
-        task1_window_min=TASK1_WINDOW_MIN_DATE,
-        task1_window_max=TASK1_WINDOW_MAX_DATE,
+        task1_window_min=t1_min,
+        task1_window_max=t1_max,
         task1_available_dates=t1_avail,
         task1_default_date=t1_default,
         task1_window_expired=t1_expired,
-        task2_window_min=TASK2_WINDOW_MIN_DATE,
-        task2_end_date=TASK2_WINDOW_END_DATE,
+        task2_window_min=period_start,
+        task2_end_date=period_end,
         task2_effective_start_date=t2_eff_start,
         task2_active_dates=t2_active,
         task2_window_expired=t2_expired,
         task3_effective_start_date=t3_eff_start,
-        task3_end_date=TASK3_WINDOW_END_DATE,
+        task3_end_date=period_end,
         task3_active_dates=t3_active,
+        reporting_period_start=period_start,
+        reporting_period_end=period_end,
+        window_mode=eff_mode,
+        timezone_name="Asia/Kolkata",
     )
 
 
@@ -157,23 +261,36 @@ def get_required_dates(now_override: Optional[datetime] = None) -> List[date]:
     return get_task1_available_dates(now_override=now_override)
 
 
-def validate_date(d: date, now_override: Optional[datetime] = None, allow_past_in_window: bool = False) -> date:
+def validate_date(
+    d: date,
+    now_override: Optional[datetime] = None,
+    allow_past_in_window: bool = False,
+    allow_explicit_historical: bool = True,
+) -> date:
     """
-    Enforces Task 1 December 2026 bounds: [1 Dec 2026, 30 Dec 2026].
-    When allow_past_in_window=False, also enforces that d is within the active non-expired
-    window if today is inside December.
+    Validates an operational travel date without hardcoded annual/monthly expiry.
+    - Rejects non-date values or absurd out-of-range calendar years.
+    - Preserves explicitly supplied historical or future user dates when
+      `allow_explicit_historical=True` (default).
+    - When `allow_past_in_window=False` and `allow_explicit_historical=False`,
+      enforces active non-expired dates from `resolve_date_config()`.
     """
-    if d < TASK1_WINDOW_MIN_DATE or d > TASK1_WINDOW_MAX_DATE:
+    if not isinstance(d, date) or isinstance(d, datetime):
+        if isinstance(d, datetime):
+            d = d.date()
+        else:
+            raise ValueError(f"Expected datetime.date, got {type(d).__name__}: {d!r}")
+    if d < MIN_VALID_OPERATIONAL_DATE or d > MAX_VALID_OPERATIONAL_DATE:
         raise ValueError(
-            f"Date {d} is outside the allowed December 2026 range "
-            f"({TASK1_WINDOW_MIN_DATE} to {TASK1_WINDOW_MAX_DATE})"
+            f"Date {d} is outside valid operational calendar bounds "
+            f"({MIN_VALID_OPERATIONAL_DATE} to {MAX_VALID_OPERATIONAL_DATE})"
         )
-    if not allow_past_in_window:
+    if not allow_past_in_window and not allow_explicit_historical:
         res = resolve_date_config(now_override=now_override)
         if res.task1_available_dates and d < res.task1_available_dates[0]:
             raise ValueError(
                 f"Date {d} is expired for collection date {res.collection_date} "
-                f"(active Task 1 range: {res.task1_available_dates[0]} to {TASK1_WINDOW_MAX_DATE})"
+                f"(active Task 1 range: {res.task1_available_dates[0]} to {res.task1_window_max})"
             )
     return d
 

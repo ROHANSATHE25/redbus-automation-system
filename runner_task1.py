@@ -22,7 +22,14 @@ from config import (
     validate_date,
 )
 from config_task1 import ROUTES_40, TARGET_DATE, BROWSER_CONFIG
+from coverage_ledger import (
+    CoverageLedgerEntry,
+    RouteDateCoverageLedger,
+    classify_route_date_status,
+    detect_duplicate_bus_identities,
+)
 from crawler_task1 import RedBusTask1Crawler
+from website_verifier import build_dom_evidence_map
 from excel_engine_task1 import Task1ExcelEngine
 from instance_lock import InstanceLock
 from isolated_worker_pool import IsolatedWorkerPool
@@ -57,13 +64,28 @@ class Task1Runner:
         date_config: Optional[DateResolution] = None,
         store_db_path: Optional[str] = None,
         skip_prerun_gate: bool = False,
+        execution_mode: str = "NEW_RUN",
+        run_id: Optional[str] = None,
     ):
+        from execution_modes import (
+            validate_execution_mode,
+            generate_run_id,
+            generate_snapshot_id,
+            EXEC_MODE_NEW_RUN,
+        )
+
         self._skip_prerun_gate = bool(skip_prerun_gate)
+        self.execution_mode = validate_execution_mode(execution_mode)
         # Freeze resolved December 2026 date configuration for the active run
         self.date_config = date_config or resolve_date_config()
         self.worker_profile = get_optimal_worker_profile("TASK1")
         self.collection_date: date = self.date_config.collection_date
-        self.snapshot_id: str = self.date_config.snapshot_id
+        self.run_id: str = run_id or generate_run_id("T1")
+        self.snapshot_id: str = (
+            generate_snapshot_id("T1SNAP")
+            if self.execution_mode == EXEC_MODE_NEW_RUN
+            else self.date_config.snapshot_id
+        )
         self.snapshot_timestamp: str = self.date_config.snapshot_timestamp.strftime("%Y-%m-%d %H:%M:%S")
         self.target_date = validate_task1_date(target_date or self.date_config.task1_default_date)
         self.headless = headless
@@ -117,13 +139,21 @@ class Task1Runner:
         self.crawler = RedBusTask1Crawler(headless=self.headless)
         self.audit_records: List[Dict[str, Any]] = []
         self.validation_failures_total: int = 0
+        self._dom_evidence_map: Dict[Any, Dict[str, Any]] = {}
+        self.coverage_ledger = RouteDateCoverageLedger()
+        self.coverage_ledger_path = os.path.join(
+            self.project_dir, f"task1_coverage_ledger_{d_tag}_c{c_tag}.json"
+        )
 
     def _load_existing_audit(self) -> set:
         """
-        Loads completed routes from PROCESSING_STATUS ONLY if collected on the SAME
-        collection_date (today IST) for the same target_date. Never reuses yesterday's
-        collection as today's fresh run.
+        Loads completed routes ONLY when execution_mode == RESUME_RUN and the record
+        matches the same collection_date and target_date.
+        In NEW_RUN mode, never reuses completed observations from an earlier independent run
+        (while preserving historical checkpoints on disk).
         """
+        if getattr(self, "execution_mode", "NEW_RUN") == "NEW_RUN":
+            return set()
         completed_names = set()
         today_iso = self.collection_date.strftime("%Y-%m-%d")
         target_iso = self.target_date.strftime("%Y-%m-%d")
@@ -373,6 +403,58 @@ class Task1Runner:
                     total_seat_layouts += sl_ok
                     print(f"    Excel Staged: {write_stats['written']} rows (New: {write_stats['new_rows']}, Updated: {write_stats['existing_updated']})")
 
+                # Wire live DOM listing cards captured during navigation into website verification evidence map
+                dom_cards = fetch_res.get("dom_cards") or []
+                if dom_cards:
+                    route_dom_map = build_dom_evidence_map(
+                        sheet_name=s_name,
+                        dom_cards=dom_cards,
+                        listings=validated_listings,
+                        travel_date_iso=None,
+                    )
+                    self._dom_evidence_map.update(route_dom_map)
+
+                # Record explicit route-date entry in production Coverage Ledger
+                inv_meta = fetch_res.get("inventory_metadata") or {}
+                dup_info = detect_duplicate_bus_identities(validated_listings)
+                source_avail = status not in ("SOURCE_ACCESS_BLOCKED", "BLOCKED")
+                resp_valid = status not in ("FAILED", "RETRYABLE_FAILURE", "DATE_NOT_VERIFIED", "SOURCE_ACCESS_BLOCKED", "BLOCKED")
+                ledger_status = classify_route_date_status(
+                    expected_source_count=reported if resp_valid else None,
+                    retrieved_listing_count=collected,
+                    extracted_rates_count=actual_fares_count,
+                    retrieved_seat_layouts_count=sl_ok,
+                    rate_mismatches=val_failures_count,
+                    identity_mismatches=dup_info.get("duplicate_count", 0),
+                    source_available=source_avail,
+                    source_response_valid=resp_valid,
+                    website_evidence_verified=bool(dom_cards),
+                )
+                self.coverage_ledger.record(
+                    CoverageLedgerEntry(
+                        route_id=r_id,
+                        route_name=r_name,
+                        journey_date=t_iso,
+                        expected_source_count=reported if resp_valid else None,
+                        retrieved_listing_count=collected,
+                        unique_service_count=dup_info.get("unique_identities", collected),
+                        extracted_rates_count=actual_fares_count,
+                        retrieved_seat_layouts_count=sl_ok,
+                        written_excel_records_count=write_stats["written"],
+                        missing_records_count=max(0, (reported or 0) - collected),
+                        rejected_records_count=max(0, len(raw_listings) - collected),
+                        retry_count=0,
+                        source_available=source_avail,
+                        verification_status=ledger_status,
+                        failure_reason=err_detail,
+                        private_expected_count=inv_meta.get("private_count"),
+                        rtc_collapsed_count=int(inv_meta.get("rtc_collapsed_count", 0) or 0),
+                        duplicate_identities_count=dup_info.get("duplicate_count", 0),
+                        website_dom_cards_captured=len(dom_cards),
+                        website_verification_status="CAPTURED" if dom_cards else "UNAVAILABLE",
+                    )
+                )
+
                 audit_entry = {
                     "route_name": r_name,
                     "origin": route["from_city"],
@@ -466,21 +548,145 @@ class Task1Runner:
                 await pool.run(pending_routes, _process_one_route)
 
         finally:
-            # Single coordinated final Excel publication
-            print("\nFinalizing Task 1 workbook (single coordinated write)...")
+            # Single coordinated final Excel publication via Pre-Publication Quality Gate
+            print("\nFinalizing Task 1 workbook (staged pre-publication quality gate)...")
+            from publication_gate import stage_and_publish_workbook
+            from website_verifier import verify_task1_workbook_against_website
+
+            web_ver_holder: Dict[str, Any] = {}
+
+            def _t1_save_candidate(staging_path: str) -> None:
+                orig_out = self.excel_engine.output_path
+                try:
+                    self.excel_engine.output_path = staging_path
+                    self.excel_engine.finalize(self.audit_records, target_date=self.target_date)
+                finally:
+                    self.excel_engine.output_path = orig_out
+
+            def _t1_extra_validator(candidate_path: str) -> Dict[str, Any]:
+                wv = verify_task1_workbook_against_website(
+                    candidate_path,
+                    self.target_date,
+                    self._dom_evidence_map,
+                    collection_timestamp=self.snapshot_timestamp,
+                )
+                web_ver_holder["summary"] = wv
+                return {
+                    "passed": (wv.get("pricing_mismatches", 0) == 0 and wv.get("booked_seat_mismatches", 0) == 0),
+                    "website_verification": {k: v for k, v in wv.items() if k != "records"},
+                }
+
             with self.profiler.measure("task1_excel_finalize_sec"):
-                self.excel_engine.finalize(self.audit_records, target_date=self.target_date)
-            if pending_excel_route_keys:
+                pub_res = stage_and_publish_workbook(
+                    save_candidate_fn=_t1_save_candidate,
+                    final_path=self.output_desktop,
+                    run_date=self.collection_date,
+                    extra_validator=_t1_extra_validator,
+                    store=self.store,
+                    run_id=self.run_id,
+                    snapshot_id=self.snapshot_id,
+                )
+            if pub_res.get("published") and pending_excel_route_keys:
                 self.checkpoint_store.mark_excel_committed(pending_excel_route_keys)
 
-        # Automatic Post-Run Saved Workbook Validation Gate (Section 20)
-        from validation_pipeline import audit_saved_workbook_formulas_and_integrity
-        post_audit = audit_saved_workbook_formulas_and_integrity(self.output_desktop)
+        post_audit = pub_res.get("audit") or {"passed": False, "status": "AUDIT_FAILED", "total_route_sheets": 0, "total_bus_rows": 0, "formula_mismatches": 0, "format_mismatches": 0, "row_ref_errors": 0, "datetime_errors": 0}
+        web_ver = web_ver_holder.get("summary") or {
+            "final_status": "WEBSITE VERIFICATION UNAVAILABLE",
+            "total_website_records_checked": 0,
+            "total_records": 0,
+            "website_verification_coverage_pct": 0.0,
+            "exact_pricing_matches": 0,
+            "acceptable_rate_differences": 0,
+            "pricing_mismatches": 0,
+            "booked_seat_mismatches": 0,
+            "records": [],
+        }
+        try:
+            self.store.record_website_verifications(self.run_id, self.snapshot_id, web_ver.get("records", []))
+        except Exception as wv_err:
+            print(f"  [Warning] Failed to persist Task 1 website verifications: {wv_err}", flush=True)
+
+        # Ensure every configured route is accounted for in the Coverage Ledger (even resumed/blocked routes)
+        for route_cfg in self.routes:
+            lkey = f"{route_cfg['id']}_{t_iso}"
+            if lkey not in self.coverage_ledger.entries:
+                ae = audit_by_route.get(route_cfg["display_route"].strip().lower())
+                if ae:
+                    ae_st = str(ae.get("status") or "NOT_VERIFIED")
+                    s_avail = ae_st not in ("SOURCE_ACCESS_BLOCKED", "BLOCKED")
+                    r_valid = ae_st in ("SUCCESS", "NO_LISTINGS", "PARTIAL_SEAT_LAYOUT_MISSING", "PARTIAL_RATE_UNVERIFIED")
+                    rep = int(ae.get("buses_reported", 0) or 0)
+                    col = int(ae.get("buses_collected", 0) or 0)
+                    rates_c = int(ae.get("verified_actual_fares", col) or 0)
+                    sl_c = int(ae.get("verified_seat_layouts", 0) or 0)
+                    l_st = classify_route_date_status(
+                        expected_source_count=rep if r_valid else None,
+                        retrieved_listing_count=col,
+                        extracted_rates_count=rates_c,
+                        retrieved_seat_layouts_count=sl_c,
+                        source_available=s_avail,
+                        source_response_valid=r_valid,
+                        website_evidence_verified=False,
+                    )
+                    self.coverage_ledger.record(
+                        CoverageLedgerEntry(
+                            route_id=route_cfg["id"],
+                            route_name=route_cfg["display_route"],
+                            journey_date=t_iso,
+                            expected_source_count=rep if r_valid else None,
+                            retrieved_listing_count=col,
+                            unique_service_count=col,
+                            extracted_rates_count=rates_c,
+                            retrieved_seat_layouts_count=sl_c,
+                            written_excel_records_count=int(ae.get("buses_written", 0) or 0),
+                            missing_records_count=max(0, rep - col),
+                            rejected_records_count=0,
+                            retry_count=0,
+                            source_available=s_avail,
+                            verification_status=l_st,
+                            failure_reason=str(ae.get("error_details") or ""),
+                            website_verification_status="UNAVAILABLE",
+                        )
+                    )
+                else:
+                    self.coverage_ledger.record(
+                        CoverageLedgerEntry(
+                            route_id=route_cfg["id"],
+                            route_name=route_cfg["display_route"],
+                            journey_date=t_iso,
+                            expected_source_count=None,
+                            retrieved_listing_count=0,
+                            unique_service_count=0,
+                            extracted_rates_count=0,
+                            retrieved_seat_layouts_count=0,
+                            written_excel_records_count=0,
+                            missing_records_count=0,
+                            rejected_records_count=0,
+                            retry_count=0,
+                            source_available=True,
+                            verification_status="NOT_VERIFIED",
+                            failure_reason="Route not executed in this run",
+                            website_verification_status="UNAVAILABLE",
+                        )
+                    )
+        ledger_summary = self.coverage_ledger.summary()
+        try:
+            self.coverage_ledger.export_json(self.coverage_ledger_path)
+        except Exception as leg_err:
+            print(f"  [Warning] Failed to export Task 1 coverage ledger: {leg_err}", flush=True)
         print(
-            f"  [Post-Run Workbook Audit] status={post_audit['status']} | "
-            f"sheets={post_audit['total_route_sheets']}/40 | rows={post_audit['total_bus_rows']} | "
-            f"formula_mm={post_audit['formula_mismatches']} | fmt_mm={post_audit['format_mismatches']} | "
-            f"row_ref_err={post_audit['row_ref_errors']}",
+            f"  [Pre-Publication Gate] published={pub_res['published']} | status={pub_res['status']} | "
+            f"sheets={post_audit.get('total_route_sheets')}/40 | rows={post_audit.get('total_bus_rows')} | "
+            f"formula_mm={post_audit.get('formula_mismatches')} | fmt_mm={post_audit.get('format_mismatches')} | "
+            f"row_ref_err={post_audit.get('row_ref_errors')} | dt_err={post_audit.get('datetime_errors')}",
+            flush=True,
+        )
+        print(
+            f"  [Website-to-Excel Audit] status={web_ver['final_status']} | "
+            f"checked={web_ver['total_website_records_checked']}/{web_ver['total_records']} "
+            f"({web_ver['website_verification_coverage_pct']:.2f}%) | "
+            f"exact={web_ver['exact_pricing_matches']} | within_30={web_ver.get('acceptable_rate_differences', 0)} | "
+            f"rate_mm={web_ver['pricing_mismatches']} | booked_mm={web_ver['booked_seat_mismatches']}",
             flush=True,
         )
 
@@ -488,17 +694,25 @@ class Task1Runner:
         all_success = (
             completed == n_routes
             and n_routes > 0
+            and bool(pub_res.get("published"))
             and bool(post_audit.get("passed"))
+            and web_ver.get("pricing_mismatches", 0) == 0
+            and web_ver.get("booked_seat_mismatches", 0) == 0
             and all(r.get("status") in ("SUCCESS", "NO_LISTINGS") for r in self.audit_records)
         )
         return {
             "success": all_success,
+            "published": bool(pub_res.get("published")),
+            "publication_status": pub_res.get("status"),
             "completed_routes": completed,
             "total_routes": n_routes,
             "total_buses": total_buses_collected,
             "output_desktop": self.output_desktop,
             "final_workbook": self.output_desktop,
             "post_run_audit": {k: v for k, v in post_audit.items() if k != "per_route_summary"},
+            "website_verification": {k: v for k, v in web_ver.items() if k != "records"},
+            "coverage_ledger_summary": ledger_summary,
+            "coverage_ledger_path": self.coverage_ledger_path,
         }
 
     def _print_execution_summary(self, total_buses: int, total_layouts: int):

@@ -1,12 +1,12 @@
 {
-  "calculation_version": "2.1.0",
-  "rate_calculator.py": "511d1a69de0fc2bffc9576b2fee7731a8a2a9c36d7ef9cb9b5feaf3e77320900",
+  "calculation_version": "2.2.0",
+  "rate_calculator.py": "77ea991c1d7cf831bd64823bee28972bde4def133d8804192080eb967784d38e",
   "business_logic_contract.json": "251187a1a2f7ca8f547387074cd917258733627e5822105b5ff7ffceeebb25ab",
   "golden_regression_tests.py": "b419c2bbf6413227a1f432a9e36b067757000f1a498998306fb2ad5b37d40f36",
   "rate_calculator_functions": {
     "parse_valid_positive_fare": "2aae3ee77361596260c4fef5e690e1b8005c22832fc9d9006b3d7eed25438a7a",
-    "_extract_explicit_tax_sum": "535628e8c51ca15b0e985e13f208aaedc9c82d6fb68c3f2710b533b339bc68ec",
-    "extract_listing_actual_rate_with_status": "ce7e8f47cbed84f443ac4ff80c29c6ea08d12ed4d7c2a608faef9d2d2e5bce47",
+    "_extract_explicit_tax_sum": "5d49896d61d009950ca6193c38e59d24abf68625d807c5fc7dc22bc5f99f17bc",
+    "extract_listing_actual_rate_with_status": "682dd2868e1c543de2d021da2e18ffdabc11b1fbfa85718668201d5e8492cded",
     "extract_listing_actual_rate": "a2e9d201e1fcbd40fc4f95f0b9e41bad7d60b74b3ddb713ffe9d851288e87dae",
     "_is_non_passenger_element": "04b19b288f2c1dd4aa1cdbd9d3a789a363917551c29d66c1c9433b6e9976819b",
     "_seat_identity_key": "db5312cba5254028f84584d2009d3c6f55603dfaa6e68076111caa272f788fa6",
@@ -24,7 +24,7 @@
     "build_task1_row_formulas": "1ac74f81e906af18f8602d0bb8c9c4fbfb912cd05b86bca1367a128b69ba8d8b",
     "calculate_booked_and_total_seats_with_status": "8fc5f3e6e6f0fd71abb14cfc22cec42b68183c1eaea69378e299be13f02dbdb2",
     "calculate_booked_and_total_seats": "01a035ea8443cc689ebd175b9d66dbeb16efa8a1e19769eb2f1586cbfc71d230",
-    "calculate_seat_layout_rates": "33919acba975b5dd88967a697254df258ba842d88bd68c411fb82929e95e51ed"
+    "calculate_seat_layout_rates": "fa1806efd2c3902c5b860720aa102284eed1a3f9e32193b82a47a5b9358f3daf"
   },
   "crawler_task1_methods": {
     "calculate_mode_fare": "6a90b0ce0bcf3901be7e54f9eb4c9c8fed87ec60d053cef64fd01e9a13a0e0a4",

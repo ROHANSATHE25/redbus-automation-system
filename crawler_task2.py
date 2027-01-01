@@ -16,6 +16,8 @@ from typing import List, Dict, Any, Optional, Tuple, Set
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Response, Request
 from config import BROWSER_CONFIG, AMENITY_TOILET_ID
 from config_task2 import validate_date
+from coverage_ledger import extract_authoritative_inventory_counts
+from website_verifier import extract_live_dom_listing_cards
 from rate_calculator import (
     CALCULATION_VERSION,
     STATUS_VERIFIED,
@@ -119,13 +121,15 @@ class Task2RedBusCrawler:
 
         # Seat-layout batching, jitter, and retry/backoff settings (tuned via forensics; preserves adaptive 429 backoff)
         self.sl_batch_size: int = 12
-        self.base_batch_pause_range: Tuple[float, float] = (0.15, 0.30)
+        self.base_batch_pause_range: Tuple[float, float] = (0.10, 0.20)
         self.extra_batch_pause_sec: float = 0.0
-        self.max_sl_retries: int = 3
-        self.retry_backoff_secs: Tuple[float, ...] = (1.0, 2.0, 4.0)
+        self.max_sl_retries: int = 2
+        self.retry_backoff_secs: Tuple[float, ...] = (0.5, 1.5)
         self.sl_failure_logs: List[Dict[str, Any]] = []
         self._last_target_url: Optional[str] = None
         self._last_route_info: Optional[Dict[str, Any]] = None
+        self._dom_cards_by_route_date: Dict[Tuple[int, str], List[Dict[str, Any]]] = {}
+        self._inv_meta: Dict[str, Any] = {}
 
     def is_healthy(self) -> bool:
         """Verifies that playwright, browser, context, and page are alive, connected, and usable."""
@@ -258,9 +262,11 @@ class Task2RedBusCrawler:
                     data = await resp.json()
                     self._first_raw = data
                     inner = data.get("data", {}) or {}
+                    inv_meta = extract_authoritative_inventory_counts(inner)
+                    self._inv_meta = inv_meta
                     self._total_count = (
-                        inner.get("totalCount")
-                        or (inner.get("metaData", {}) or {}).get("totalCount")
+                        inv_meta.get("authoritative_expected_count")
+                        or inv_meta.get("reported_total_count")
                         or len(inner.get("inventories", []) or [])
                     )
                     self._first_invs = inner.get("inventories", []) or []
@@ -304,6 +310,19 @@ class Task2RedBusCrawler:
                     self._from_city_id = int(self._api_qs.get("fromCity", [0])[0])
                     self._to_city_id = int(self._api_qs.get("toCity", [0])[0])
                     self._base_post_body = json.loads(self._first_post_body)
+                    # Capture live DOM listing cards right on the already-navigated SRP page (0 extra HTTP navigations)
+                    try:
+                        dom_cards = await extract_live_dom_listing_cards(
+                            self.page,
+                            scroll_virtual_list=True,
+                            max_scroll_steps=20,
+                            stall_limit=3,
+                            scroll_delay_ms=160,
+                        )
+                        if dom_cards:
+                            self._dom_cards_by_route_date[(int(route_info["id"]), initial_date.strftime("%Y-%m-%d"))] = dom_cards
+                    except Exception:
+                        pass
                     return True
             except Exception as e:
                 print(f"    [prepare_route retry {attempt+1}] error: {e}")
@@ -321,6 +340,7 @@ class Task2RedBusCrawler:
         travel_date: date,
         target_keys: Optional[Set[Tuple[str, str]]] = None,
         target_operators: Optional[Set[str]] = None,
+        restrict_to_reference_operators: bool = False,
     ) -> Dict[str, Any]:
         """Fetches buses and verified seat layouts for one route and date, with Task 1 candidate pre-filtering."""
         validate_date(travel_date)
@@ -466,13 +486,18 @@ class Task2RedBusCrawler:
                 result["status"] = "DATE_NOT_VERIFIED"
                 result["error_details"] = f"RedBus returned DOJ {verified_doj} instead of requested {date_iso}"
                 return result
+            inv_meta = extract_authoritative_inventory_counts(inner)
             total_count = (
-                inner.get("totalCount")
-                or (inner.get("metaData", {}) or {}).get("totalCount")
+                inv_meta.get("authoritative_expected_count")
+                or inv_meta.get("reported_total_count")
                 or len(inventories)
             )
 
             result["buses_reported"] = total_count
+            result["inventory_metadata"] = inv_meta
+            captured_dom = self._dom_cards_by_route_date.get((int(route_info["id"]), date_iso))
+            if captured_dom:
+                result["dom_cards"] = list(captured_dom)
 
             if total_count == 0 or len(inventories) == 0:
                 result["status"] = "NO_LISTINGS"
@@ -518,11 +543,12 @@ class Task2RedBusCrawler:
                             if (res.ok) {
                                 const j = await res.json();
                                 const invs = (j && j.data && j.data.inventories) ? j.data.inventories : [];
-                                return { ok: true, status: res.status, inventories: invs };
+                                return { ok: true, status: res.status, url: u, inventories: invs };
                             }
-                            return { ok: false, status: res.status, inventories: [] };
+                            const ra = res.status === 429 ? res.headers.get('Retry-After') : null;
+                            return { ok: false, status: res.status, url: u, retryAfter: ra ? parseInt(ra, 10) : null, inventories: [] };
                         } catch (e) {
-                            return { ok: false, status: 0, error: e.toString(), inventories: [] };
+                            return { ok: false, status: 0, url: u, error: e.toString(), inventories: [] };
                         }
                     });
                     return await Promise.all(promises);
@@ -543,10 +569,19 @@ class Task2RedBusCrawler:
                     else:
                         raise
                 new_added = 0
+                retryable_urls: List[str] = []
+                retry_wait_sec = 0.0
                 for page_res in (batches or []):
                     if isinstance(page_res, dict):
                         if not page_res.get("ok"):
-                            pagination_errors.append(page_res)
+                            st_code = int(page_res.get("status") or 0)
+                            # Bounded adaptive retry on transient 429/5xx/network errors (NEVER retry 403 WAF blocks)
+                            if st_code in (0, 429, 500, 502, 503, 504) and page_res.get("url"):
+                                retryable_urls.append(page_res["url"])
+                                ra = page_res.get("retryAfter")
+                                retry_wait_sec = max(retry_wait_sec, float(ra) if ra else (2.0 if st_code == 429 else 1.0))
+                            else:
+                                pagination_errors.append(page_res)
                             continue
                         batch = page_res.get("inventories") or []
                     else:
@@ -557,6 +592,25 @@ class Task2RedBusCrawler:
                             seen_ids.add(uid)
                             inventories.append(b)
                             new_added += 1
+
+                # Bounded single adaptive backoff retry for transient 429/5xx pagination failures
+                if retryable_urls:
+                    await asyncio.sleep(min(10.0, retry_wait_sec + random.uniform(0.2, 0.7)))
+                    try:
+                        retry_batches = await self.page.evaluate(batch_js, {"urls": retryable_urls, "body": body_copy})
+                    except Exception:
+                        retry_batches = []
+                    for r_res in (retry_batches or []):
+                        if isinstance(r_res, dict) and not r_res.get("ok"):
+                            pagination_errors.append(r_res)
+                            continue
+                        r_invs = r_res.get("inventories") or [] if isinstance(r_res, dict) else (r_res or [])
+                        for b in r_invs:
+                            uid = (b.get("operatorId"), b.get("serviceId"), b.get("departureTime"))
+                            if uid not in seen_ids:
+                                seen_ids.add(uid)
+                                inventories.append(b)
+                                new_added += 1
                 if not batches or new_added == 0:
                     break
 
@@ -591,7 +645,10 @@ class Task2RedBusCrawler:
                         if rt_id_int in seen_chunk_rts:
                             continue
 
-                        if target_keys is not None and target_operators is not None:
+                        # Only filter operators when explicitly requested AND reference operators are non-empty.
+                        # By default (restrict_to_reference_operators=False), preserve ALL eligible services
+                        # including newly appearing future-date services and routes missing Task 1 references.
+                        if restrict_to_reference_operators and target_keys and target_operators:
                             raw_op = b.get("travelsName") or b.get("operatorName")
                             c_op = _clean_op(raw_op)
                             c_tm = _norm_time(b.get("departureTime"))
@@ -977,10 +1034,12 @@ class Task2RedBusCrawler:
         seat_layouts: Dict[int, Dict[str, Any]],
         sl_errors: Dict[int, str],
         phase_label: str,
+        max_retries: Optional[int] = None,
     ):
         pending = list(chunk)
         max_server_retry_after = 0
-        for attempt in range(self.max_sl_retries + 1):
+        eff_max_retries = self.max_sl_retries if max_retries is None else max_retries
+        for attempt in range(eff_max_retries + 1):
             if not pending:
                 break
             if attempt > 0:
@@ -1096,7 +1155,7 @@ class Task2RedBusCrawler:
             await asyncio.sleep(random.uniform(lo, hi) + self.extra_batch_pause_sec)
             for j in range(0, len(missing_items), batch_size):
                 m_chunk = missing_items[j : j + batch_size]
-                await self._run_sl_chunk_with_retries(m_chunk, date_iso, seat_layouts, sl_errors, phase_label="final-pass")
+                await self._run_sl_chunk_with_retries(m_chunk, date_iso, seat_layouts, sl_errors, phase_label="final-pass", max_retries=0)
                 if j + batch_size < len(missing_items):
                     await asyncio.sleep(random.uniform(lo, hi) + self.extra_batch_pause_sec)
 

@@ -15,19 +15,41 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from paths import TEMPLATE_WORKBOOK
+from config import get_india_today, resolve_date_config, resolve_reporting_period
+import calendar
 
-# Permanent fixed December display window for all 40 route sheets & TASK2_BOOKED_RATE
-# Cols V/W (22,23) = 01-Dec-2026 ... Cols AX/AY (50,51) = 15-Dec-2026 (51 total columns)
+# Approved initial fixed December display window (01-Dec-2026 to 15-Dec-2026)
 FIXED_DISPLAY_START_DATE = date(2026, 12, 1)
 FIXED_DISPLAY_END_DATE = date(2026, 12, 15)
 
 
+def resolve_full_month_period(reference_date: date) -> Tuple[date, date]:
+    """Returns (first_day_of_month, last_day_of_month) for `reference_date`."""
+    last_day = calendar.monthrange(reference_date.year, reference_date.month)[1]
+    return (
+        date(reference_date.year, reference_date.month, 1),
+        date(reference_date.year, reference_date.month, last_day),
+    )
+
+
 def get_fixed_display_dates(
-    start_date: date = FIXED_DISPLAY_START_DATE,
-    end_date: date = FIXED_DISPLAY_END_DATE,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    reference_date: Optional[date] = None,
 ) -> List[date]:
-    """Returns the permanent 15-day fixed display date axis (01-Dec-2026 to 15-Dec-2026)."""
-    return [start_date + timedelta(days=i) for i in range((end_date - start_date).days + 1)]
+    """
+    Returns the full-month display date axis (01..month_end, e.g. 01–31 Dec 2026)
+    for route sheets & TASK2_BOOKED_RATE so days 1..15 and 16..31 always appear
+    in their permanent calendar-date column positions without overwriting 1..15.
+    """
+    if start_date is not None and end_date is not None:
+        s, e = start_date, end_date
+    elif reference_date is not None:
+        s, e = resolve_full_month_period(reference_date)
+    else:
+        ref = get_india_today()
+        s, e = resolve_full_month_period(ref)
+    return [s + timedelta(days=i) for i in range((e - s).days + 1)]
 
 # Exact 21-column header sequence from NEW ROUTE.xlsx (Cols A..U)
 NEW_ROUTE_HEADERS: List[str] = [
@@ -71,6 +93,20 @@ def clear_freeze_and_splits(wb) -> None:
             sv.pane = None
             sv.selection = []
             sv.topLeftCell = "A1"
+
+
+def verify_no_freeze_panes(wb) -> Tuple[bool, List[str]]:
+    """Verifies that no worksheet in `wb` has active freeze panes or split panes."""
+    offenders: List[str] = []
+    for ws in wb.worksheets:
+        if ws.freeze_panes is not None:
+            offenders.append(f"{ws.title}:freeze_panes={ws.freeze_panes}")
+            continue
+        if ws.views and ws.views.sheetView:
+            sv = ws.views.sheetView[0]
+            if getattr(sv, "pane", None) is not None:
+                offenders.append(f"{ws.title}:pane={sv.pane}")
+    return (len(offenders) == 0, offenders)
 
 
 def _copy_cell_style_dict(cell) -> Dict[str, Any]:
@@ -201,8 +237,55 @@ def apply_new_route_template(
             c1.border = fallback_border
             c1.alignment = ALIGN_CENTER_WRAP
 
-    # Always use the permanent fixed 01-Dec..15-Dec display axis (Cols V..AY = 30 cols; 51 total cols)
-    display_dates = get_fixed_display_dates()
+    # Derive reporting-period display axis covering active_dates (preserves exact 01–15 Dec 2026
+    # 51-column layout while automatically supporting 16–31 Dec 2026 and all subsequent months/leap years)
+    if active_dates:
+        min_d = min(active_dates)
+        max_d = max(active_dates)
+        m_start, _ = resolve_full_month_period(min_d)
+        _, m_end = resolve_full_month_period(max_d)
+        disp_start = min(m_start, min_d)
+        disp_end = max(m_end, max_d)
+        display_dates = get_fixed_display_dates(start_date=disp_start, end_date=disp_end)
+    else:
+        display_dates = get_fixed_display_dates()
+    active_iso_set = {d.strftime("%Y-%m-%d") for d in (active_dates or [])}
+
+    # Phase 10: Explicit date-aware data migration BEFORE modifying date headers.
+    orig_date_cols: Dict[str, Tuple[int, int]] = {}
+    max_existing_col = max(ws.max_column, 21 + 2 * len(display_dates))
+    c_scan = 22
+    while c_scan <= max_existing_col:
+        hdr_v = ws.cell(1, c_scan).value
+        parsed_d: Optional[date] = None
+        if isinstance(hdr_v, datetime):
+            parsed_d = hdr_v.date()
+        elif isinstance(hdr_v, date):
+            parsed_d = hdr_v
+        elif isinstance(hdr_v, str) and hdr_v.strip():
+            s_hdr = hdr_v.strip()
+            for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%m-%d-%y", "%d-%b-%Y", "%d-%b-%y"):
+                try:
+                    parsed_d = datetime.strptime(s_hdr, fmt).date()
+                    break
+                except ValueError:
+                    continue
+        if parsed_d is not None:
+            orig_date_cols[parsed_d.strftime("%Y-%m-%d")] = (c_scan, c_scan + 1)
+            c_scan += 2
+        else:
+            c_scan += 1
+
+    captured_values: Dict[Tuple[int, str], Tuple[Any, Any]] = {}
+    if orig_date_cols and ws.max_row >= 3:
+        for r_idx in range(3, ws.max_row + 1):
+            for d_iso, (ob_col, or_col) in orig_date_cols.items():
+                bv = ws.cell(r_idx, ob_col).value
+                rv = ws.cell(r_idx, or_col).value
+                if bv is not None or rv is not None:
+                    captured_values[(r_idx, d_iso)] = (bv, rv)
+            for c_clr in range(22, max_existing_col + 1):
+                ws.cell(r_idx, c_clr).value = None
 
     # 2. Unmerge any existing Row 1 merges in Cols V+ (col >= 22) to prevent overlap/duplicates
     for rng in list(ws.merged_cells.ranges):
@@ -210,7 +293,6 @@ def apply_new_route_template(
             ws.unmerge_cells(str(rng))
 
     # Clear old Row 1 & Row 2 values in Cols V+ before writing permanent 01–15 Dec dates
-    max_existing_col = max(ws.max_column, 21 + 2 * len(display_dates))
     for c in range(22, max_existing_col + 1):
         ws.cell(1, c).value = None
         ws.cell(2, c).value = None
@@ -263,5 +345,15 @@ def apply_new_route_template(
         ws.merge_cells(start_row=1, start_column=b_col, end_row=1, end_column=r_col)
         date_col_map[d_iso] = (b_col, r_col)
         curr_col += 2
+
+    # 4. Remap ONLY valid active-date values into their exact permanent columns (expired dates remain blank)
+    if captured_values:
+        for (r_idx, d_iso), (bv, rv) in captured_values.items():
+            if d_iso in active_iso_set and d_iso in date_col_map:
+                nb_col, nr_col = date_col_map[d_iso]
+                if bv is not None:
+                    ws.cell(r_idx, nb_col).value = bv
+                if rv is not None:
+                    ws.cell(r_idx, nr_col).value = rv
 
     return date_col_map

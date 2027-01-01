@@ -12,11 +12,14 @@ from typing import Any, Dict, List, Optional
 
 from config import (
     IST_TZ,
+    MIN_VALID_OPERATIONAL_DATE,
+    MAX_VALID_OPERATIONAL_DATE,
     ROUTES_40,
     TASK3_WINDOW_MIN_DATE as DEFAULT_START_DATE,
     TASK3_WINDOW_END_DATE as TASK3_HARD_END_DATE,
     get_india_today,
     resolve_date_config,
+    resolve_reporting_period,
 )
 
 # Exact 40 Task 3 worksheet names in authoritative order (no prefixes, no spaces around hyphen)
@@ -87,10 +90,16 @@ TASK3_ROUTE_BY_ID: Dict[int, Dict[str, Any]] = {int(r["id"]): r for r in TASK3_R
 def get_task3_output_filename(
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
+    now_override: Optional[datetime] = None,
 ) -> str:
-    """Dynamically derives the Task 3 output filename from the configured reporting period."""
-    s = start_date or DEFAULT_START_DATE
-    e = end_date or TASK3_HARD_END_DATE
+    """Dynamically derives the Task 3 output filename from the resolved or explicit reporting period."""
+    if start_date is None or end_date is None:
+        res = resolve_date_config(now_override=now_override)
+        s = start_date or res.reporting_period_start
+        e = end_date or res.reporting_period_end
+    else:
+        s = start_date
+        e = end_date
     if s.year == e.year and s.month == e.month:
         mon = s.strftime("%b").upper()
         return f"TASK3_{s.day:02d}_TO_{e.day:02d}_{mon}_{s.year}.xlsx"
@@ -103,15 +112,26 @@ def get_task3_dates(
     now_override: Optional[datetime] = None,
 ) -> List[date]:
     """
-    Generates the full configured Task 3 horizontal Journey Date axis
-    (permanently fixed 01-Dec-2026 to 15-Dec-2026, 15 dates inclusive).
+    Generates the Task 3 horizontal Journey Date axis.
+    - Preserves explicitly supplied user date ranges (never silently overrides historical reruns).
+    - When omitted, resolves the active Asia/Kolkata reporting period automatically
+      (01–15 Dec 2026 during early Dec 2026; 16–31 Dec 2026, Jan 2027, leap-year Feb 2028, etc.).
     """
-    s = start_date or DEFAULT_START_DATE
-    e = min(end_date or TASK3_HARD_END_DATE, TASK3_HARD_END_DATE)
+    if start_date is None and end_date is None:
+        res = resolve_date_config(now_override=now_override)
+        s, e = res.reporting_period_start, res.reporting_period_end
+    elif start_date is not None and end_date is None:
+        s = validate_task3_date(start_date)
+        _, e = resolve_reporting_period(s)
+    elif start_date is None and end_date is not None:
+        e = validate_task3_date(end_date)
+        s, _ = resolve_reporting_period(e)
+    else:
+        s = validate_task3_date(start_date)
+        e = validate_task3_date(end_date)
+
     if s > e:
         raise ValueError(f"Task 3 start date {s} cannot be after end date {e}")
-    if s < DEFAULT_START_DATE:
-        raise ValueError(f"Task 3 start date {s} cannot be before reporting period start {DEFAULT_START_DATE}")
     return [s + timedelta(days=i) for i in range((e - s).days + 1)]
 
 
@@ -121,17 +141,23 @@ def get_task3_visible_collection_dates(
     current_ist_date: Optional[date] = None,
 ) -> List[date]:
     """
-    Generates the dynamic vertical Collection Date axis:
-    visible_collection_end = min(current_ist_date, reporting_end_date)
-    visible_collection_dates = inclusive_date_range(reporting_start_date, visible_collection_end)
-    If current_ist_date < reporting_start_date, returns an empty list (no metric rows).
-    Never generates future Collection Date rows.
+    Generates the dynamic vertical Collection Date axis preserving Day 1 -> Day N progression:
+      Day 1: Day 1
+      Day 2: Days 1..2
+      Day 3: Days 1..3
+      ... through min(current_ist_date, reporting_end_date).
+    Never generates future Collection Date rows beyond current_ist_date.
     """
-    s = start_date or DEFAULT_START_DATE
-    e = min(end_date or TASK3_HARD_END_DATE, TASK3_HARD_END_DATE)
+    today_ist = current_ist_date if current_ist_date is not None else get_india_today()
+    if start_date is None or end_date is None:
+        p_start, p_end = resolve_reporting_period(today_ist)
+        s = start_date or p_start
+        e = end_date or p_end
+    else:
+        s = start_date
+        e = end_date
     if s > e:
         raise ValueError(f"Task 3 start date {s} cannot be after end date {e}")
-    today_ist = current_ist_date if current_ist_date is not None else get_india_today()
     if today_ist < s:
         return []
     visible_end = min(today_ist, e)
@@ -139,10 +165,14 @@ def get_task3_visible_collection_dates(
 
 
 def validate_task3_date(d: date) -> date:
-    """Enforces that date lies strictly within the configured December reporting period."""
-    if d < DEFAULT_START_DATE or d > TASK3_HARD_END_DATE:
+    """Validates a Task 3 calendar date without hardcoded monthly/annual expiry."""
+    if isinstance(d, datetime):
+        d = d.date()
+    if not isinstance(d, date):
+        raise ValueError(f"Expected datetime.date, got {type(d).__name__}: {d!r}")
+    if d < MIN_VALID_OPERATIONAL_DATE or d > MAX_VALID_OPERATIONAL_DATE:
         raise ValueError(
-            f"Task 3 date {d} outside configured December reporting period "
-            f"({DEFAULT_START_DATE} to {TASK3_HARD_END_DATE})"
+            f"Task 3 date {d} outside valid operational calendar bounds "
+            f"({MIN_VALID_OPERATIONAL_DATE} to {MAX_VALID_OPERATIONAL_DATE})"
         )
     return d

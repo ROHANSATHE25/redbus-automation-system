@@ -15,6 +15,8 @@ from typing import List, Dict, Any, Optional, Tuple
 
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Response, Request
 from config_task1 import BROWSER_CONFIG, AMENITY_TOILET_ID, BUS_MODELS
+from coverage_ledger import extract_authoritative_inventory_counts
+from website_verifier import extract_live_dom_listing_cards
 from rate_calculator import (
     CALCULATION_VERSION,
     STATUS_VERIFIED,
@@ -144,8 +146,9 @@ class RedBusTask1Crawler:
             inner = data.get("data", {}) or {}
             self._first_raw = data
             self._first_invs = list(inner.get("inventories", []) or [])
-            meta = inner.get("metaData", {}) or {}
-            self._total_count = meta.get("totalCount", 0) or 0
+            inv_meta = extract_authoritative_inventory_counts(inner)
+            self._inv_meta = inv_meta
+            self._total_count = inv_meta.get("authoritative_expected_count") or inv_meta.get("reported_total_count") or 0
             self._first_api_url = response.url
             if getattr(self, "_first_response_event", None) is not None:
                 self._first_response_event.set()
@@ -156,6 +159,7 @@ class RedBusTask1Crawler:
         self._first_raw = None
         self._first_invs = []
         self._total_count = 0
+        self._inv_meta = {}
         self._first_api_url = None
         self._first_post_body = None
         self._first_response_event = asyncio.Event()
@@ -435,11 +439,26 @@ class RedBusTask1Crawler:
 
             total_count = self._total_count or len(self._first_invs)
             result["buses_reported"] = total_count
+            result["inventory_metadata"] = dict(getattr(self, "_inv_meta", {}) or {})
 
             if total_count == 0 or len(self._first_invs) == 0:
                 result["status"] = "NO_LISTINGS"
                 result["notes"] = f"Zero listings for {date_str}."
                 return result
+
+            # Capture live rendered DOM listing cards from already-loaded SRP page (0 extra HTTP navigations)
+            dom_cards: List[Dict[str, Any]] = []
+            try:
+                dom_cards = await extract_live_dom_listing_cards(
+                    self.page,
+                    scroll_virtual_list=True,
+                    max_scroll_steps=25,
+                    stall_limit=3,
+                    scroll_delay_ms=160,
+                )
+            except Exception as dom_exc:
+                result["dom_capture_error"] = f"{type(dom_exc).__name__}: {dom_exc}"
+            result["dom_cards"] = dom_cards
 
             # Extract city IDs from API URL
             from_city_id = 0

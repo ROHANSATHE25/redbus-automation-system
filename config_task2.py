@@ -13,19 +13,23 @@ from config import (
     BROWSER_CONFIG,
     AMENITY_TOILET_ID,
     BUS_MODELS,
+    MIN_VALID_OPERATIONAL_DATE,
+    MAX_VALID_OPERATIONAL_DATE,
     TASK1_WINDOW_MIN_DATE as TASK1_MIN_DATE,
     TASK2_WINDOW_MIN_DATE as TASK2_MIN_DATE,
     TASK2_WINDOW_END_DATE as TASK2_HARD_END_DATE,
     resolve_date_config,
+    resolve_reporting_period,
 )
 
-# Dynamic effective start date resolved from Asia/Kolkata
+# Dynamic effective start and end dates resolved from Asia/Kolkata
 _res = resolve_date_config()
-TASK2_DEFAULT_START = _res.task2_effective_start_date or TASK2_MIN_DATE
+TASK2_DEFAULT_START = _res.task2_effective_start_date or _res.reporting_period_start
+TASK2_DEFAULT_END = _res.task2_end_date
 
 # Backwards compatibility aliases
 START_DATE = TASK2_DEFAULT_START
-END_DATE = TASK2_HARD_END_DATE
+END_DATE = TASK2_DEFAULT_END
 
 
 def get_task2_active_dates(now_override: Optional[datetime] = None) -> List[date]:
@@ -47,23 +51,28 @@ def get_required_dates(
     now_override: Optional[datetime] = None,
 ) -> List[date]:
     """
-    Generates consecutive Task 2 travel dates from start through end (strictly capped at 15 Dec 2026).
-    When start is omitted, uses effective start date = max(today_ist, 1 Dec 2026).
-    Returns [] if window is expired and no explicit historical start was provided.
+    Generates consecutive Task 2 travel dates from start through end.
+    - Preserves explicitly supplied user date ranges (including historical reruns
+      and future reporting periods like 16–31 Dec 2026 or 2027+).
+    - When omitted, defaults to the active dynamic Asia/Kolkata reporting window.
     """
     res = resolve_date_config(now_override=now_override)
     if start is None:
         if res.task2_window_expired:
             return []
-        s = res.task2_effective_start_date or TASK2_MIN_DATE
+        s = res.task2_effective_start_date or res.reporting_period_start
     else:
-        s = start
+        s = validate_date(start)
 
-    e = min(end or TASK2_HARD_END_DATE, TASK2_HARD_END_DATE)
+    if end is None:
+        # Derive reporting period end for explicit start, or active period end
+        _, p_end = resolve_reporting_period(s)
+        e = p_end if start is not None else res.task2_end_date
+    else:
+        e = validate_date(end)
+
     if s > e:
-        raise ValueError(f"Start date {s} cannot be after end date {e} (fixed cap {TASK2_HARD_END_DATE})")
-    if s < TASK2_MIN_DATE:
-        raise ValueError(f"Start date {s} cannot be before minimum date {TASK2_MIN_DATE}")
+        raise ValueError(f"Start date {s} cannot be after end date {e}")
 
     dates: List[date] = []
     curr = s
@@ -74,11 +83,15 @@ def get_required_dates(
 
 
 def validate_date(d: date) -> date:
-    """Enforces Task 2 bounds: [1 Dec 2026, 15 Dec 2026] inclusive."""
-    if d < TASK2_MIN_DATE or d > TASK2_HARD_END_DATE:
+    """Validates a Task 2 calendar date without hardcoded monthly/annual expiry."""
+    if isinstance(d, datetime):
+        d = d.date()
+    if not isinstance(d, date):
+        raise ValueError(f"Expected datetime.date, got {type(d).__name__}: {d!r}")
+    if d < MIN_VALID_OPERATIONAL_DATE or d > MAX_VALID_OPERATIONAL_DATE:
         raise ValueError(
-            f"Date {d} is outside allowed Task 2 December 2026 range "
-            f"({TASK2_MIN_DATE} to {TASK2_HARD_END_DATE})"
+            f"Date {d} is outside valid operational calendar bounds "
+            f"({MIN_VALID_OPERATIONAL_DATE} to {MAX_VALID_OPERATIONAL_DATE})"
         )
     return d
 

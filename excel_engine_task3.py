@@ -51,8 +51,21 @@ class Task3ExcelEngine:
         end_date: Optional[date] = None,
         current_ist_date: Optional[date] = None,
     ):
-        self.start_date = start_date or DEFAULT_START_DATE
-        self.end_date = min(end_date or TASK3_HARD_END_DATE, TASK3_HARD_END_DATE)
+        if start_date is not None and end_date is not None:
+            self.start_date = start_date
+            self.end_date = end_date
+        else:
+            from config import resolve_date_config, resolve_reporting_period
+            res_cfg = resolve_date_config(collection_date_override=current_ist_date)
+            if start_date is not None:
+                self.start_date = start_date
+                _, self.end_date = resolve_reporting_period(self.start_date)
+            elif end_date is not None:
+                self.end_date = end_date
+                self.start_date, _ = resolve_reporting_period(self.end_date)
+            else:
+                self.start_date = res_cfg.reporting_period_start
+                self.end_date = res_cfg.reporting_period_end
         self.current_ist_date = current_ist_date
         # Horizontal Journey Dates: permanently fixed 01-Dec-2026 .. 15-Dec-2026 (15 cols)
         self.dates: List[date] = get_task3_dates(self.start_date, self.end_date)
@@ -291,11 +304,15 @@ class Task3ExcelEngine:
             "visible_collection_dates": len(self.visible_collection_dates),
         }
 
-    def save_atomic(self) -> Tuple[bool, str]:
+    def save_atomic(
+        self,
+        pre_publish_validator: Optional[Any] = None,
+    ) -> Tuple[bool, str]:
         """
-        Saves workbook to a temp file, validates ZIP & openpyxl reopen + exact 40 sheet names,
-        flushes via fsync, and atomically replaces the published workbook.
-        Preserves existing published file if locked by Excel.
+        Saves workbook to a temp file, validates ZIP & openpyxl reopen + exact 40 sheet names
+        + optional record-level pre-publication completeness validator, flushes via fsync,
+        and atomically replaces the published workbook.
+        Preserves existing published file untouched if validation fails or file is locked.
         """
         dest_abs = os.path.abspath(self.output_path)
         dest_dir = os.path.dirname(dest_abs)
@@ -316,6 +333,11 @@ class Task3ExcelEngine:
                     return False, f"Worksheet names mismatch: got {len(val_wb.sheetnames)} sheets"
             finally:
                 val_wb.close()
+
+            if pre_publish_validator is not None:
+                gate_res = pre_publish_validator(tmp_path)
+                if isinstance(gate_res, dict) and not gate_res.get("passed", False):
+                    return False, f"Task 3 pre-publication completeness gate rejected candidate: {gate_res.get('reason', 'FAILED')}"
 
             with open(tmp_path, "rb+") as f:
                 f.flush()

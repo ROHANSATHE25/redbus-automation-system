@@ -29,7 +29,9 @@ from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
-CALCULATION_VERSION = "2.1.0"
+from decimal import Decimal, InvalidOperation
+
+CALCULATION_VERSION = "2.2.0"
 
 # Authoritative data-quality status constants (Section 16 & 21)
 STATUS_VERIFIED = "VERIFIED"
@@ -50,13 +52,30 @@ STATUS_DATA_INTEGRITY_FAILURE = "DATA_INTEGRITY_FAILURE"
 
 _CURRENCY_CLEAN_RE = re.compile(r"(?:₹|Rs\.?|INR|,|\s+)", re.IGNORECASE)
 
-_EXPLICIT_TAX_KEYS: Tuple[str, ...] = (
+_TOTAL_TAX_ALIAS_KEYS: Tuple[str, ...] = (
     "BusOperatorGST",
     "GST",
     "gst",
     "tax",
     "taxAmount",
+    "serviceTax",
+    "totalTax",
 )
+
+_COMPONENT_TAX_KEYS: Tuple[str, ...] = (
+    "cgst",
+    "CGST",
+    "sgst",
+    "SGST",
+    "utgst",
+    "UTGST",
+    "igst",
+    "IGST",
+    "cess",
+    "CESS",
+)
+
+_EXPLICIT_TAX_KEYS: Tuple[str, ...] = _TOTAL_TAX_ALIAS_KEYS + _COMPONENT_TAX_KEYS
 
 _NON_PASSENGER_ID_PREFIXES: Tuple[str, ...] = (
     "RB_",
@@ -152,45 +171,95 @@ def parse_valid_positive_fare(val: Any) -> Optional[float]:
     return round(f_val, 2)
 
 
-def _extract_explicit_tax_sum(f_obj: Dict[str, Any]) -> float:
+def _to_decimal_positive(val: Any) -> Optional[Decimal]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        d = Decimal(str(val).strip())
+        if d.is_nan() or d.is_infinite() or d <= Decimal("0"):
+            return None
+        return d.quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def _extract_explicit_tax_with_status(f_obj: Dict[str, Any]) -> Tuple[float, str]:
     """
-    Sums ONLY explicit positive tax fields present in a seat's fares dictionary.
+    Extracts explicit tax using Decimal precision while distinguishing:
+    - Duplicate total-tax aliases (GST, gst, tax, taxAmount, BusOperatorGST) -> NEVER summed twice.
+    - Genuine additive component taxes (cgst + sgst + utgst + igst + cess) -> summed by unique component.
+    - Conflicting tax aliases (e.g. GST=50 vs taxAmount=80) -> returns (0.0, 'CONFLICTING_TAX_METADATA').
     Never applies arbitrary percentage-based GST estimation.
     """
-    tax_sum = 0.0
-    for tk in _EXPLICIT_TAX_KEYS:
+    if not isinstance(f_obj, dict):
+        return 0.0, "NO_TAX_METADATA"
+
+    # 1. Collect unique total-tax alias values
+    alias_vals: List[Decimal] = []
+    for tk in _TOTAL_TAX_ALIAS_KEYS:
         if tk in f_obj:
-            tv = f_obj.get(tk)
-            if tv is not None and not isinstance(tv, bool):
-                try:
-                    ftv = float(tv)
-                    if not math.isnan(ftv) and not math.isinf(ftv) and ftv > 0.0:
-                        tax_sum += ftv
-                except (TypeError, ValueError):
-                    pass
-    return tax_sum
+            dv = _to_decimal_positive(f_obj.get(tk))
+            if dv is not None:
+                alias_vals.append(dv)
+
+    # 2. Collect unique component-tax values (case-insensitive component name)
+    comp_by_name: Dict[str, Decimal] = {}
+    for ck in _COMPONENT_TAX_KEYS:
+        if ck in f_obj:
+            dv = _to_decimal_positive(f_obj.get(ck))
+            if dv is not None:
+                cname = ck.lower()
+                if cname in comp_by_name and abs(comp_by_name[cname] - dv) > Decimal("0.01"):
+                    return 0.0, "CONFLICTING_TAX_METADATA"
+                comp_by_name[cname] = dv
+
+    if alias_vals:
+        first = alias_vals[0]
+        for other in alias_vals[1:]:
+            if abs(other - first) > Decimal("0.01"):
+                return 0.0, "CONFLICTING_TAX_METADATA"
+        if comp_by_name:
+            comp_sum = sum(comp_by_name.values(), Decimal("0.00"))
+            if abs(comp_sum - first) > Decimal("0.05"):
+                return 0.0, "CONFLICTING_TAX_METADATA"
+        return float(first), "VERIFIED_TOTAL_TAX"
+
+    if comp_by_name:
+        comp_sum = sum(comp_by_name.values(), Decimal("0.00"))
+        return float(comp_sum), "VERIFIED_COMPONENT_TAX"
+
+    return 0.0, "NO_TAX_METADATA"
 
 
-def extract_listing_actual_rate_with_status(bus: Dict[str, Any]) -> Tuple[Optional[float], str]:
+def _extract_explicit_tax_sum(f_obj: Dict[str, Any]) -> float:
     """
-    Authoritative extractor for Actual Rate (final customer-facing fare displayed on the
-    main RedBus listing card) shared by Task 1 and Task 2, returning (rate, status).
-
-    Priority:
-    1. Active operatorOfferCampaign.Vld is True -> min(DiscountedPrices)
-    2. fareDetailsBySeatType[*].discountedPrice -> min(...)
-    3. Direct top-level discounted fare fields (finalDiscountedFare, discountedFare, discountedPrice)
-    4. Direct normal customer-facing card fare fields (cardFare, finalFare, minFare)
-    5. fareDetailsBySeatType[*].basePrice / fare -> min(...)
-    6. fareList -> min(...)
-
-    Strictly prohibited:
-    - Never reads crossed-out OriginalPrices / originalFare / mrp.
-    - Never uses seat-layout fares as Actual Rate.
-    - Never estimates or fabricates a fare.
+    Returns deduplicated explicit tax amount for a seat's fares dictionary.
+    Never sums duplicate tax aliases and never applies arbitrary percentage GST estimation.
     """
+    val, _ = _extract_explicit_tax_with_status(f_obj)
+    return val
+
+
+def extract_listing_actual_rate_with_provenance(
+    bus: Dict[str, Any],
+    snapshot_id: str = "",
+) -> Dict[str, Any]:
+    """
+    Authoritative extractor for Actual Rate (final consumer-facing fare displayed on the
+    main RedBus listing card) returning full field-level provenance and conflict detection.
+    """
+    base_prov: Dict[str, Any] = {
+        "rate": None,
+        "status": STATUS_ACTUAL_RATE_UNVERIFIED,
+        "selected_field": None,
+        "source_value": None,
+        "transformation": "NONE",
+        "schema": "UNKNOWN",
+        "conflict_details": "",
+        "snapshot_id": snapshot_id,
+    }
     if not isinstance(bus, dict) or not bus:
-        return None, STATUS_ACTUAL_RATE_UNVERIFIED
+        return base_prov
 
     has_known_schema_key = any(k in bus for k in _KNOWN_LISTING_FARE_KEYS)
 
@@ -205,7 +274,16 @@ def extract_listing_actual_rate_with_status(bus: Dict[str, Any]) -> Tuple[Option
                     if val is not None:
                         disc_prices.append(val)
         if disc_prices:
-            return min(disc_prices), STATUS_VERIFIED
+            chosen = min(disc_prices)
+            return {
+                **base_prov,
+                "rate": chosen,
+                "status": STATUS_VERIFIED,
+                "selected_field": "operatorOfferCampaign.CmpgList.DiscountedPrices",
+                "source_value": chosen,
+                "transformation": "MIN_POSITIVE",
+                "schema": "REDBUS_CAMPAIGN_V1",
+            }
 
     # 2. Discounted price in fareDetailsBySeatType
     fd = bus.get("fareDetailsBySeatType")
@@ -219,19 +297,66 @@ def extract_listing_actual_rate_with_status(bus: Dict[str, Any]) -> Tuple[Option
                         if val is not None:
                             fd_disc.append(val)
         if fd_disc:
-            return min(fd_disc), STATUS_VERIFIED
+            chosen = min(fd_disc)
+            return {
+                **base_prov,
+                "rate": chosen,
+                "status": STATUS_VERIFIED,
+                "selected_field": "fareDetailsBySeatType.discountedPrice",
+                "source_value": chosen,
+                "transformation": "MIN_POSITIVE",
+                "schema": "REDBUS_SEAT_TYPE_DISCOUNT_V1",
+            }
 
-    # 3. Direct top-level discounted listing card fare fields
+    # 3. Direct top-level discounted listing card fare fields (with conflict detection)
+    top_disc: Dict[str, float] = {}
     for field in ("finalDiscountedFare", "discountedFare", "discountedPrice"):
         v = parse_valid_positive_fare(bus.get(field))
         if v is not None:
-            return v, STATUS_VERIFIED
+            top_disc[field] = v
+    if top_disc:
+        distinct_vals = {round(v, 2) for v in top_disc.values()}
+        if len(distinct_vals) > 1:
+            return {
+                **base_prov,
+                "status": STATUS_ACTUAL_RATE_UNVERIFIED,
+                "conflict_details": f"CONFLICTING_TOP_DISCOUNT_FIELDS:{top_disc}",
+                "schema": "REDBUS_TOP_LEVEL_DISCOUNT_V1",
+            }
+        sel_field, sel_val = next(iter(top_disc.items()))
+        return {
+            **base_prov,
+            "rate": sel_val,
+            "status": STATUS_VERIFIED,
+            "selected_field": sel_field,
+            "source_value": sel_val,
+            "schema": "REDBUS_TOP_LEVEL_DISCOUNT_V1",
+        }
 
-    # 4. Direct normal customer-facing card fare fields
+    # 4. Direct normal customer-facing card fare fields (with conflict detection)
+    top_card: Dict[str, float] = {}
     for field in ("cardFare", "finalFare", "minFare"):
         v = parse_valid_positive_fare(bus.get(field))
         if v is not None:
-            return v, STATUS_VERIFIED
+            top_card[field] = v
+    if top_card:
+        distinct_vals = {round(v, 2) for v in top_card.values()}
+        if len(distinct_vals) > 1:
+            return {
+                **base_prov,
+                "status": STATUS_ACTUAL_RATE_UNVERIFIED,
+                "conflict_details": f"CONFLICTING_CARD_FARE_FIELDS:{top_card}",
+                "schema": "REDBUS_CARD_FARE_V1",
+            }
+        sel_field, sel_val = next(iter(top_card.items()))
+        return {
+            **base_prov,
+            "rate": sel_val,
+            "status": STATUS_VERIFIED,
+            "selected_field": sel_field,
+            "source_value": sel_val,
+            "schema": "REDBUS_CARD_FARE_V1",
+        }
 
     # 5. Standard seat-type fare from fareDetailsBySeatType (no active discount)
     if isinstance(fd, dict):
@@ -245,19 +370,46 @@ def extract_listing_actual_rate_with_status(bus: Dict[str, Any]) -> Tuple[Option
                         if v is not None:
                             fd_base.append(v)
         if fd_base:
-            return min(fd_base), STATUS_VERIFIED
+            chosen = min(fd_base)
+            return {
+                **base_prov,
+                "rate": chosen,
+                "status": STATUS_VERIFIED,
+                "selected_field": "fareDetailsBySeatType.basePrice",
+                "source_value": chosen,
+                "transformation": "MIN_POSITIVE",
+                "schema": "REDBUS_SEAT_TYPE_BASE_V1",
+            }
 
     # 6. Verified positive fareList entries (plain 'Onwards' card price)
     fare_list = bus.get("fareList")
     if isinstance(fare_list, list) and fare_list:
         fares = [v for f in fare_list if (v := parse_valid_positive_fare(f)) is not None]
         if fares:
-            return min(fares), STATUS_VERIFIED
+            chosen = min(fares)
+            return {
+                **base_prov,
+                "rate": chosen,
+                "status": STATUS_VERIFIED,
+                "selected_field": "fareList",
+                "source_value": chosen,
+                "transformation": "MIN_POSITIVE",
+                "schema": "REDBUS_FARELIST_V1",
+            }
 
     if not has_known_schema_key:
-        return None, STATUS_SOURCE_SCHEMA_CHANGED
+        return {**base_prov, "status": STATUS_SOURCE_SCHEMA_CHANGED}
 
-    return None, STATUS_ACTUAL_RATE_UNVERIFIED
+    return base_prov
+
+
+def extract_listing_actual_rate_with_status(bus: Dict[str, Any]) -> Tuple[Optional[float], str]:
+    """
+    Authoritative extractor for Actual Rate (final customer-facing fare displayed on the
+    main RedBus listing card) shared by Task 1 and Task 2, returning (rate, status).
+    """
+    prov = extract_listing_actual_rate_with_provenance(bus)
+    return prov["rate"], prov["status"]
 
 
 def extract_listing_actual_rate(bus: Dict[str, Any]) -> Optional[float]:
@@ -872,34 +1024,52 @@ def calculate_seat_layout_rates(
         base_result["basic_rate_status"] = STATUS_PARTIAL_SEAT_LAYOUT_MISSING
         return base_result
 
+    # Detect conflicting duplicate physical seat records before deduplication
+    seen_seat_meta: Dict[Tuple[str, str], Tuple[str, Optional[float]]] = {}
+    for s in seatlist:
+        if not isinstance(s, dict) or _is_non_passenger_element(s):
+            continue
+        sk = _seat_identity_key(s)
+        if sk is None:
+            continue
+        cur_sig = (classify_seat_status(s), parse_seat_fare(s))
+        if sk in seen_seat_meta and seen_seat_meta[sk] != cur_sig:
+            base_result["rate_status"] = STATUS_DATA_INTEGRITY_FAILURE
+            base_result["average_rate_status"] = STATUS_AVERAGE_RATE_UNVERIFIED
+            base_result["basic_rate_status"] = STATUS_BASIC_RATE_UNVERIFIED
+            return base_result
+        seen_seat_meta[sk] = cur_sig
+
     real_seats = deduplicate_real_seats(seatlist)
     base_result["total_real_seats"] = len(real_seats)
 
     if not real_seats:
         base_result["rate_status"] = STATUS_PARTIAL_SEAT_LAYOUT_MISSING
-        base_result["average_rate_status"] = STATUS_PARTIAL_SEAT_LAYOUT_MISSING
-        base_result["basic_rate_status"] = STATUS_PARTIAL_SEAT_LAYOUT_MISSING
+        base_result["average_rate_status"] = STATUS_AVERAGE_RATE_UNVERIFIED
+        base_result["basic_rate_status"] = STATUS_BASIC_RATE_UNVERIFIED
         return base_result
 
+    # Validate BOTH lower-than-expected and higher-than-expected seat counts
     if isinstance(expected_total_seats, int) and not isinstance(expected_total_seats, bool):
-        if expected_total_seats > 0 and len(real_seats) < expected_total_seats:
+        if expected_total_seats > 0 and len(real_seats) != expected_total_seats:
             base_result["rate_status"] = STATUS_PARTIAL_SEAT_LAYOUT_MISSING
-            base_result["average_rate_status"] = STATUS_PARTIAL_SEAT_LAYOUT_MISSING
-            base_result["basic_rate_status"] = STATUS_PARTIAL_SEAT_LAYOUT_MISSING
+            base_result["average_rate_status"] = STATUS_AVERAGE_RATE_UNVERIFIED
+            base_result["basic_rate_status"] = STATUS_BASIC_RATE_UNVERIFIED
             return base_result
 
     statuses = [classify_seat_status(s) for s in real_seats]
-    known_count = sum(1 for st in statuses if st != "UNKNOWN")
-    if 0 < known_count < len(real_seats):
+    unknown_count = sum(1 for st in statuses if st == "UNKNOWN")
+    if unknown_count > 0:
+        # Never treat UNKNOWN seats as eligible unless approved source semantics establish it
         base_result["rate_status"] = STATUS_PARTIAL_SEAT_LAYOUT_MISSING
         base_result["average_rate_status"] = STATUS_AVERAGE_RATE_UNVERIFIED
         base_result["basic_rate_status"] = STATUS_BASIC_RATE_UNVERIFIED
         return base_result
 
-    # Eligible seats: real passenger seats that are available (exclude booked & blocked/reserved)
+    # Eligible seats: real passenger seats strictly classified as AVAILABLE
     eligible_seats = [
         s for s, st in zip(real_seats, statuses)
-        if st in ("AVAILABLE", "UNKNOWN")
+        if st == "AVAILABLE"
     ]
     base_result["eligible_seats_count"] = len(eligible_seats)
 
@@ -940,7 +1110,9 @@ def calculate_seat_layout_rates(
         base_result["basic_rate_status"] = STATUS_BASIC_RATE_UNVERIFIED
         return base_result
 
-    if valid_current_fares:
+    # Completeness gate (Phase 8): require complete eligible fare coverage to mark VERIFIED.
+    # Preserve independently verified unaffected metrics.
+    if valid_current_fares and len(valid_current_fares) == len(target_seats):
         mode_info = calculate_mode_with_tie_info(valid_current_fares)
         base_result["average_rate"] = mode_info["average_rate"]
         base_result["average_rate_status"] = STATUS_VERIFIED
@@ -951,7 +1123,7 @@ def calculate_seat_layout_rates(
         base_result["average_rate"] = None
         base_result["average_rate_status"] = STATUS_AVERAGE_RATE_UNVERIFIED
 
-    if valid_base_fares:
+    if valid_base_fares and len(valid_base_fares) == len(target_seats):
         base_result["basic_rate"] = calculate_basic_rate(valid_base_fares)
         base_result["basic_rate_status"] = STATUS_VERIFIED
     else:

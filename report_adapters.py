@@ -105,29 +105,62 @@ class Task2ReportAdapter:
         ref_d = ref_date or start_date
         combos_written = 0
         buses_written_total = 0
+        source_map = {}
+        t1_ref_map = {}
 
         for route in active_routes:
             rid = int(route["id"])
             ref_listings = self.store.get_observations_for_route_date(rid, ref_d)
             if ref_listings:
+                t1_ref_map[rid] = list(ref_listings)
                 engine.register_reference_buses(route, ref_listings)
 
             for d in dates:
                 d_iso = d.strftime("%Y-%m-%d")
                 listings = self.store.get_observations_for_route_date(rid, d)
+                source_map[(rid, d_iso)] = list(listings)
                 if listings:
                     upd = engine.update_route_date_data(route, listings, d)
                     buses_written_total += upd.get("buses_written", 0)
                     combos_written += 1
                 job = jobs.get((rid, d_iso))
                 if job and job.get("audit_entry"):
-                    engine.record_audit_entry(job["audit_entry"])
+                    ae = dict(job["audit_entry"])
+                    if listings:
+                        rs_w = upd.get("route_sheet_matched", upd.get("buses_written", 0))
+                        rs_n = upd.get("route_sheet_new_rows_added", upd.get("new_rows_added", 0))
+                        ae["buses_written"] = min(upd.get("buses_written", 0), rs_w)
+                        ae["new_rows_added"] = rs_n
+                        ae["existing_rows_updated"] = max(0, ae["buses_written"] - rs_n)
+                    engine.record_audit_entry(ae)
 
-        save_ok = engine.save_atomic()
+        from publication_gate import stage_and_publish_workbook
+        from validation_pipeline import reconcile_task2_source_to_workbook_cells
+
+        def _adapter_validator(cand_path: str) -> Dict[str, Any]:
+            return reconcile_task2_source_to_workbook_cells(
+                wb_path=cand_path,
+                source_observations_by_route_date=source_map,
+                active_dates=dates,
+                task1_reference_by_route=t1_ref_map,
+                run_date=start_date,
+                routes=active_routes,
+                require_processing_status_parity=False,
+            )
+
+        pub = stage_and_publish_workbook(
+            save_candidate_fn=lambda p: engine.wb.save(p),
+            final_path=output_path,
+            run_date=start_date,
+            extra_validator=_adapter_validator,
+            store=self.store,
+        )
+        save_ok = bool(pub.get("published"))
         elapsed = time.perf_counter() - t0
         return {
             "output_path": output_path,
             "save_ok": save_ok,
+            "publication_status": pub.get("status"),
             "combos_expected": len(active_routes) * len(dates),
             "combos_written": combos_written,
             "buses_written": buses_written_total,

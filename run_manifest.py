@@ -44,6 +44,12 @@ class RunManifest:
         self.data["mode"] = mode
         self.save()
 
+    def set_resolved_dates(self, resolved_dates: Dict[str, Any]) -> None:
+        """Persists resolved run dates in execution metadata so resumed runs keep original dates."""
+        self.data["resolved_dates"] = dict(resolved_dates)
+        self.data["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.save()
+
     def record_stage(
         self,
         stage: str,
